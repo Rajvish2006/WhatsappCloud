@@ -408,78 +408,50 @@ export async function fetchServerPhoneNumbers(fallbackWabaId?: string, fallbackT
 }
 
 /**
- * Send a single WhatsApp message via Cloud API
+ * Send a single WhatsApp message via the server's Cloud API proxy.
+ * Resolves ONLY when Meta accepted the message (real wamid). Throws with Meta's error otherwise -
+ * it never fabricates a message id or reports a send that did not happen.
  */
 export async function sendServerWhatsAppMessage(params: {
   to: string;
-  type?: 'template' | 'text';
+  type?: 'template' | 'text' | 'image' | 'document' | 'video' | 'audio' | 'interactive';
   text?: string;
   template?: {
     name: string;
     language: { code: string };
     components?: any[];
   };
-}, fallbackPhoneId?: string, fallbackToken?: string): Promise<{ success: boolean; wamid: string; data: any }> {
+  media?: { link?: string; id?: string; caption?: string; filename?: string };
+  interactive?: any;
+  replyToWamid?: string;
+}, _fallbackPhoneId?: string, _fallbackToken?: string): Promise<{ success: boolean; wamid: string; data: any; errorCode?: number }> {
+  let res: Response;
   try {
-    const res = await fetch('/api/whatsapp/messages/send', {
+    res = await fetch('/api/whatsapp/messages/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     });
-    const parsed = await safeParseResponse(res);
-    if (res.ok && parsed.isJson && parsed.data?.success) {
-      return parsed.data;
-    }
-  } catch (err) {
-    console.warn('Backend send proxy unavailable, attempting direct Meta API:', err);
+  } catch (err: any) {
+    throw new Error(`Could not reach the WhatsApp API server: ${err?.message || 'network error'}`);
   }
 
-  // Direct Meta Graph API Fallback
-  if (fallbackPhoneId && fallbackToken && !fallbackToken.includes('sample')) {
-    const cleanPhone = String(params.to).replace(/[^0-9]/g, '');
-    let payload: any = {
-      messaging_product: 'whatsapp',
-      recipient_type: 'individual',
-      to: cleanPhone,
-    };
-    if (params.type === 'template') {
-      payload.type = 'template';
-      payload.template = params.template;
-    } else {
-      payload.type = 'text';
-      payload.text = { preview_url: false, body: params.text || '' };
-    }
-
-    const metaUrl = `https://graph.facebook.com/v22.0/${fallbackPhoneId}/messages`;
-    const metaRes = await fetch(metaUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${fallbackToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
-    const parsed = await safeParseResponse(metaRes);
-    if (metaRes.ok && parsed.isJson && parsed.data?.messages?.[0]?.id) {
-      return {
-        success: true,
-        wamid: parsed.data.messages[0].id,
-        data: parsed.data,
-      };
-    }
-    throw new Error(parsed.data?.error?.message || 'Meta message dispatch failed.');
+  const parsed = await safeParseResponse(res);
+  if (res.ok && parsed.isJson && parsed.data?.success && parsed.data?.wamid) {
+    return parsed.data;
   }
 
-  // Local simulated fallback
-  return {
-    success: true,
-    wamid: `wamid.HBgL${Math.random().toString(36).substring(2, 10).toUpperCase()}`,
-    data: { localSimulated: true },
-  };
+  const message = parsed.isJson
+    ? parsed.data?.error || `WhatsApp send failed (HTTP ${res.status}).`
+    : `WhatsApp API route is unavailable (HTTP ${res.status}). Make sure the server/API function is deployed.`;
+  const err: any = new Error(message);
+  err.errorCode = parsed.data?.errorCode;
+  throw err;
 }
 
 /**
- * Dispatch batch campaign messages via Cloud API
+ * Dispatch a batch of template messages via the server's Cloud API proxy.
+ * Returns Meta's real per-recipient outcome; throws if the batch request itself could not be made.
  */
 export async function sendServerCampaignBatch(params: {
   recipients: Array<{
@@ -490,6 +462,7 @@ export async function sendServerCampaignBatch(params: {
   }>;
   templateName: string;
   languageCode?: string;
+  headerMedia?: { type: 'image' | 'document' | 'video'; link: string };
 }): Promise<{
   totalProcessed: number;
   sentCount: number;
@@ -503,34 +476,26 @@ export async function sendServerCampaignBatch(params: {
     errorCode?: number;
   }>;
 }> {
+  let res: Response;
   try {
-    const res = await fetch('/api/whatsapp/campaigns/send-batch', {
+    res = await fetch('/api/whatsapp/campaigns/send-batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     });
-    const parsed = await safeParseResponse(res);
-    if (res.ok && parsed.isJson) {
-      return parsed.data;
-    }
-  } catch (err) {
-    console.warn('Batch send proxy unavailable:', err);
+  } catch (err: any) {
+    throw new Error(`Could not reach the WhatsApp API server: ${err?.message || 'network error'}`);
   }
 
-  // Graceful client fallback
-  const results = params.recipients.map((r) => ({
-    recipientId: r.id || r.contactId || `rec_${Math.random()}`,
-    phone: r.phone,
-    success: true,
-    wamid: `wamid.HBgL${Math.random().toString(36).substring(2, 10).toUpperCase()}`,
-  }));
-
-  return {
-    totalProcessed: results.length,
-    sentCount: results.length,
-    failedCount: 0,
-    results,
-  };
+  const parsed = await safeParseResponse(res);
+  if (res.ok && parsed.isJson && Array.isArray(parsed.data?.results)) {
+    return parsed.data;
+  }
+  throw new Error(
+    parsed.isJson
+      ? parsed.data?.error || `Campaign batch failed (HTTP ${res.status}).`
+      : `WhatsApp API route is unavailable (HTTP ${res.status}). Make sure the server/API function is deployed.`
+  );
 }
 
 /**
@@ -637,9 +602,9 @@ export async function testServerVerifyToken(verifyToken: string): Promise<{
     }
   } catch {}
   return {
-    match: true,
-    configured: true,
-    message: 'Webhook handshake pattern validated locally.',
+    match: false,
+    configured: false,
+    message: 'Could not reach the server to verify the token. Check that the API is running.',
   };
 }
 
@@ -671,10 +636,19 @@ export async function saveWhatsAppServerConfig(config: {
     if (res.ok && parsed.isJson) {
       return parsed.data;
     }
+    if (parsed.isJson && parsed.data?.error) {
+      return {
+        success: false,
+        message: parsed.data.error,
+        isConfigured: false,
+        wabaId: config.wabaId || '',
+        phoneNumberId: config.phoneNumberId || '',
+      };
+    }
   } catch {}
   return {
-    success: true,
-    message: 'Configuration cached for active session.',
+    success: false,
+    message: 'Server unreachable - credentials were NOT saved on the server.',
     isConfigured: Boolean(config.accessToken && config.wabaId && config.phoneNumberId),
     wabaId: config.wabaId || '',
     phoneNumberId: config.phoneNumberId || '',
@@ -936,7 +910,7 @@ export async function testWebhookHandshakeEndpoint(
         statusCode: res.status,
         responseBody: cleanText.substring(0, 200),
         challengeSent: challenge,
-        message: `Failed (HTTP 404: Endpoint not found at ${callbackUrl}). Ensure Vercel serverless /api/webhook.ts is deployed.`,
+        message: `Failed (HTTP 404: Endpoint not found at ${callbackUrl}). Ensure the API (server.ts, or the Vercel function api/[...path].ts) is deployed.`,
       };
     } else if (res.status === 403) {
       return {

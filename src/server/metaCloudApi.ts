@@ -139,8 +139,138 @@ export function getMetaConfig(overrides?: Partial<MetaConfig>): MetaConfig {
     // Global infrastructure secrets: STRICTLY server environment variables, never client override
     appId: process.env.META_APP_ID || '',
     appSecret: process.env.META_APP_SECRET || '',
-    webhookVerifyToken: overrides?.webhookVerifyToken || activeRuntimeMetaConfig.webhookVerifyToken || process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || 'webcraft_verify_token_whatsapp',
+    // No hard-coded fallback: an unset verify token must never be guessable.
+    webhookVerifyToken: overrides?.webhookVerifyToken || activeRuntimeMetaConfig.webhookVerifyToken || process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '',
   };
+}
+
+// ============================================================================
+// HTTP HELPERS
+// ============================================================================
+
+const GRAPH_TIMEOUT_MS = 20_000;
+const RATE_LIMIT_CODES = new Set([4, 17, 80007, 130429, 131056]);
+
+/** fetch with an abort timeout so a hung Graph API call can never hang a request. */
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = GRAPH_TIMEOUT_MS): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error(`Meta Graph API did not respond within ${Math.round(timeoutMs / 1000)}s.`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Normalise a phone number to the digits-only E.164 form the Cloud API expects.
+ * - strips spaces, dashes, brackets and a leading "+" / "00"
+ * - if the number is 10 digits and DEFAULT_COUNTRY_CODE is set (e.g. "91"), prefixes it
+ * Returns null when the result cannot be a valid E.164 number (8-15 digits).
+ */
+export function normalizePhone(raw: unknown, defaultCountryCode = process.env.DEFAULT_COUNTRY_CODE || ''): string | null {
+  let digits = String(raw ?? '').replace(/[^0-9]/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  const cc = defaultCountryCode.replace(/\D/g, '');
+  if (cc && digits.length === 10) digits = cc + digits;
+  return digits.length >= 8 && digits.length <= 15 ? digits : null;
+}
+
+export type OutboundMessageInput = {
+  to: unknown;
+  type?: string;
+  text?: string;
+  previewUrl?: boolean;
+  template?: { name: string; language?: { code: string } | string; components?: any[] };
+  media?: { link?: string; id?: string; caption?: string; filename?: string };
+  interactive?: any;
+  replyToWamid?: string;
+};
+
+/**
+ * Build a validated Cloud API /messages payload.
+ * Supports text, template, image, document, video, audio and interactive messages.
+ */
+export function buildOutboundPayload(input: OutboundMessageInput): { payload?: any; error?: string } {
+  const to = normalizePhone(input.to);
+  if (!to) return { error: 'A valid recipient phone number in international format is required.' };
+
+  const payload: any = {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to,
+  };
+  if (input.replyToWamid) payload.context = { message_id: input.replyToWamid };
+
+  const type = (input.type || 'text').toLowerCase();
+
+  switch (type) {
+    case 'text': {
+      const body = (input.text ?? '').toString();
+      if (!body.trim()) return { error: 'Message text cannot be empty.' };
+      if (body.length > 4096) return { error: 'Message text exceeds the 4096 character WhatsApp limit.' };
+      payload.type = 'text';
+      payload.text = { preview_url: Boolean(input.previewUrl), body };
+      break;
+    }
+    case 'template': {
+      const t = input.template;
+      if (!t?.name) return { error: 'Template name is required for template messages.' };
+      const code = typeof t.language === 'string' ? t.language : t.language?.code;
+      payload.type = 'template';
+      payload.template = {
+        name: t.name,
+        language: { code: code || 'en_US' },
+        ...(t.components && t.components.length > 0 ? { components: t.components } : {}),
+      };
+      break;
+    }
+    case 'image':
+    case 'document':
+    case 'video':
+    case 'audio': {
+      const m = input.media;
+      if (!m?.link && !m?.id) return { error: `A media "link" or uploaded media "id" is required for ${type} messages.` };
+      if (m.link && !/^https:\/\//i.test(m.link)) return { error: 'Media links must be public HTTPS URLs.' };
+      payload.type = type;
+      payload[type] = {
+        ...(m.id ? { id: m.id } : { link: m.link }),
+        ...(m.caption && type !== 'audio' ? { caption: m.caption } : {}),
+        ...(m.filename && type === 'document' ? { filename: m.filename } : {}),
+      };
+      break;
+    }
+    case 'interactive': {
+      if (!input.interactive?.type) return { error: 'An "interactive" object with a type (button | list | cta_url) is required.' };
+      payload.type = 'interactive';
+      payload.interactive = input.interactive;
+      break;
+    }
+    default:
+      return { error: `Unsupported message type "${type}".` };
+  }
+
+  return { payload };
+}
+
+/** Build the template "body" component parameters from a {1: 'a', 2: 'b'} variables map. */
+export function buildTemplateBodyComponents(variables?: Record<string, unknown>): any[] | undefined {
+  if (!variables) return undefined;
+  const keys = Object.keys(variables).sort((a, b) => Number(a) - Number(b));
+  if (keys.length === 0) return undefined;
+  return [
+    {
+      type: 'body',
+      parameters: keys.map((k) => ({ type: 'text', text: String(variables[k] ?? '') })),
+    },
+  ];
 }
 
 function getMetaObjectUrl(config: MetaConfig, objectId: string, path = ''): string {
@@ -255,7 +385,7 @@ export async function verifyMetaCredentials(
     // 1. If Phone Number ID is provided, query it via Graph API
     if (config.phoneNumberId) {
       const phoneUrl = getMetaObjectUrl(config, config.phoneNumberId, '?fields=id,verified_name,display_phone_number,quality_rating,code_verification_status');
-      const phoneRes = await fetch(phoneUrl, {
+      const phoneRes = await fetchWithTimeout(phoneUrl, {
         headers: { Authorization: `Bearer ${config.accessToken}` },
       });
       const phoneBody = await phoneRes.json();
@@ -280,7 +410,7 @@ export async function verifyMetaCredentials(
     // 2. If WABA ID is provided, query it via Graph API
     if (config.wabaId) {
       const wabaUrl = getMetaObjectUrl(config, config.wabaId, '?fields=id,name,timezone_id,currency');
-      const wabaRes = await fetch(wabaUrl, {
+      const wabaRes = await fetchWithTimeout(wabaUrl, {
         headers: { Authorization: `Bearer ${config.accessToken}` },
       });
       const wabaBody = await wabaRes.json();
@@ -341,7 +471,7 @@ export async function registerPhoneNumberWithPin(
 
   try {
     const url = getMetaObjectUrl(config, config.phoneNumberId, '/register');
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(url, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${config.accessToken}`,
@@ -400,7 +530,7 @@ export async function updateVerifiedDisplayName(
       payload.pin = String(pin).replace(/\D/g, '').padStart(6, '0');
     }
 
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(url, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${config.accessToken}`,
@@ -452,7 +582,7 @@ export async function fetchTemplatesFromMeta(
       url += `&after=${encodeURIComponent(cursorAfter)}`;
     }
 
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(url, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${config.accessToken}`,
@@ -512,7 +642,7 @@ export async function createTemplateInMeta(
 
   try {
     const url = getMetaObjectUrl(config, config.wabaId, '/message_templates');
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(url, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${config.accessToken}`,
@@ -559,7 +689,7 @@ export async function fetchPhoneNumbersFromMeta(
 
   try {
     const url = getMetaObjectUrl(config, config.wabaId, '/phone_numbers?fields=id,verified_name,display_phone_number,quality_rating,code_verification_status,name_status');
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(url, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${config.accessToken}`,
@@ -606,40 +736,86 @@ export async function sendWhatsAppMessage(
 
   try {
     const url = getMetaObjectUrl(config, config.phoneNumberId, '/messages');
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${config.accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
+    const maxAttempts = 3;
 
-    const body = await response.json();
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const response = await fetchWithTimeout(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${config.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
 
-    if (!response.ok) {
-      const errDetail = body.error || { code: response.status, message: response.statusText, type: 'OAuthException' };
-      const mapped = mapMetaError(errDetail);
-      return {
-        success: false,
-        errorCode: errDetail.code,
-        error: `${mapped.message} (${mapped.recommendation})`,
-      };
+      const body = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        const errDetail = body.error || { code: response.status, message: response.statusText, type: 'OAuthException' };
+        const isRateLimited = response.status === 429 || RATE_LIMIT_CODES.has(Number(errDetail.code));
+
+        // Only retry when Meta explicitly says "slow down" - the message was NOT accepted,
+        // so a retry cannot produce a duplicate. Never retry other errors (5xx may have been accepted).
+        if (isRateLimited && attempt < maxAttempts) {
+          await sleep(1000 * 2 ** (attempt - 1));
+          continue;
+        }
+
+        const mapped = mapMetaError(errDetail);
+        return {
+          success: false,
+          errorCode: errDetail.code,
+          error: `${mapped.message} (${mapped.recommendation})`,
+        };
+      }
+
+      const res: MetaSendResponse = body;
+      const wamid = res.messages?.[0]?.id;
+      if (!wamid) {
+        return { success: false, error: 'Meta accepted the request but returned no message id.', data: res };
+      }
+
+      return { success: true, wamid, data: res };
     }
 
-    const res: MetaSendResponse = body;
-    const wamid = res.messages?.[0]?.id;
-
-    return {
-      success: true,
-      wamid,
-      data: res,
-    };
+    return { success: false, error: 'Meta Cloud API rate limit persisted after retries.' };
   } catch (err: any) {
     return {
       success: false,
       error: err?.message || 'Network error dispatching message via Meta Cloud API.',
     };
+  }
+}
+
+/**
+ * Mark an inbound message as read (shows blue ticks to the customer).
+ * Endpoint: POST /{PHONE_NUMBER_ID}/messages
+ */
+export async function markMessageAsRead(
+  config: MetaConfig,
+  wamid: string
+): Promise<{ success: boolean; error?: string }> {
+  if (!config.accessToken || !config.phoneNumberId) {
+    return { success: false, error: 'Missing Meta Phone Number ID or Access Token in server environment.' };
+  }
+  try {
+    const url = getMetaObjectUrl(config, config.phoneNumberId, '/messages');
+    const response = await fetchWithTimeout(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ messaging_product: 'whatsapp', status: 'read', message_id: wamid }),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const mapped = mapMetaError(body.error || { code: response.status, message: response.statusText, type: 'OAuthException' });
+      return { success: false, error: mapped.message };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error marking message as read.' };
   }
 }
 

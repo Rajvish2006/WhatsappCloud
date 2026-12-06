@@ -41,7 +41,9 @@ import {
   fetchServerTemplates,
   fetchInboundWebhookEvents,
   simulateInboundWebhookMessage,
-  sendServerWhatsAppMessage
+  sendServerWhatsAppMessage,
+  sendServerCampaignBatch,
+  testWebhookHandshakeEndpoint
 } from '../lib/metaApiClient';
 import {
   INITIAL_COMPANIES,
@@ -137,7 +139,7 @@ interface AppContextType {
   syncInboundWebhookMessages: () => Promise<void>;
   simulateCustomerInboundMessage: (phone: string, name: string, text: string) => Promise<{ success: boolean; message: string }>;
   simulateIncomingWebhook: (type: 'MESSAGE' | 'STATUS_UPDATE', payload: any, verifySignature?: boolean) => { success: boolean; log: string };
-  sendTestOutboundMessage: (toPhone: string, text: string, category?: CreditCategory) => { success: boolean; error?: string; wamid?: string };
+  sendTestOutboundMessage: (toPhone: string, text: string, category?: CreditCategory) => Promise<{ success: boolean; error?: string; wamid?: string }>;
   verifyWebhookConnection: (companyId?: string) => Promise<{ success: boolean; message: string }>;
   resetWebhookVerification: (companyId?: string) => void;
   updateCompanyAppCredentials: (companyId?: string) => void;
@@ -161,7 +163,7 @@ interface AppContextType {
   pauseCampaign: (campaignId: string) => void;
   resumeCampaign: (campaignId: string) => void;
   cancelCampaign: (campaignId: string) => void;
-  runCampaignSimulationStep: (campaignId: string) => void;
+  dispatchCampaignBatch: (campaignId: string) => Promise<{ success: boolean; sent: number; failed: number; error?: string }>;
 
   // Contacts & Audience
   contacts: Contact[];
@@ -178,7 +180,7 @@ interface AppContextType {
   botRules: BotAutomationRule[];
   activeConversationId: string | null;
   setActiveConversationId: (id: string | null) => void;
-  sendChatMessage: (conversationId: string, content: string, templateId?: string) => void;
+  sendChatMessage: (conversationId: string, content: string, templateId?: string) => Promise<{ success: boolean; error?: string; wamid?: string }>;
   addInternalNote: (conversationId: string, note: string) => void;
   reassignConversation: (conversationId: string, agentId: string) => void;
   toggleConversationStatus: (conversationId: string, newStatus: 'open' | 'closed' | 'OPEN' | 'RESOLVED') => void;
@@ -1280,7 +1282,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const cleanToken = credentials.accessToken.trim();
     const cleanPhoneId = credentials.phoneNumberId.trim();
     const cleanWabaId = credentials.wabaId.trim();
-    const cleanVerifyToken = (credentials.webhookVerifyToken || 'webcraft_verify_token_whatsapp').trim();
+    const cleanVerifyToken = (credentials.webhookVerifyToken || '').trim();
     const cleanVersion = credentials.graphApiVersion || 'v22.0';
 
     // 1. Update backend server runtime immediately (infrastructure secrets META_APP_ID/META_APP_SECRET remain strictly server-managed)
@@ -1529,6 +1531,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  // Delivery receipts can arrive out of order; never downgrade read -> delivered, etc.
+  const STATUS_RANK: Record<string, number> = { queued: 0, processing: 0, submitted: 1, sent: 1, delivered: 2, read: 3 };
+  const shouldApplyStatus = (current: string, next: string) => {
+    if (next === 'failed') return current !== 'read';
+    return (STATUS_RANK[next] ?? 0) >= (STATUS_RANK[current] ?? 0);
+  };
+
   const simulateIncomingWebhook = (
     type: 'MESSAGE' | 'STATUS_UPDATE',
     payload: any,
@@ -1545,7 +1554,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const next = { ...prev };
         Object.keys(next).forEach(convId => {
           next[convId] = next[convId].map(m => {
-            if (m.wabaMessageId === wabaMessageId || m.whatsapp_message_id === wabaMessageId) {
+            if ((m.wabaMessageId === wabaMessageId || m.whatsapp_message_id === wabaMessageId) && shouldApplyStatus(m.deliveryStatus, status)) {
               return { ...m, deliveryStatus: status, errorCode };
             }
             return m;
@@ -1557,7 +1566,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setCampaigns(prev => prev.map(camp => {
         let refundedAmount = 0;
         const updatedRecipients = camp.recipients.map(r => {
-          if (r.wabaMessageId === wabaMessageId || r.whatsapp_message_id === wabaMessageId) {
+          if ((r.wabaMessageId === wabaMessageId || r.whatsapp_message_id === wabaMessageId) && shouldApplyStatus(r.status, status)) {
             if (status === 'failed' && r.status !== 'failed') {
               refundedAmount += 1;
             }
@@ -1664,15 +1673,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: false, log: 'Unhandled webhook event' };
   };
 
-  const sendTestOutboundMessage = (toPhone: string, text: string, category: CreditCategory = 'UTILITY') => {
+  /** Deduct one credit AFTER Meta has accepted a single (non-campaign) message. */
+  const consumeSingleSendCredit = (toPhone: string, category: CreditCategory, wamid: string) => {
     const w = currentWallet;
     const available = category === 'MARKETING'
       ? (w.marketingTotal - w.marketingReserved - w.marketingConsumed)
       : (w.utilityTotal - w.utilityReserved - w.utilityConsumed);
-
-    if (available < 1) {
-      return { success: false, error: `Insufficient ${category} credits. Available balance: ${available}.` };
-    }
 
     setWallets(prev => {
       const cur = prev[currentCompany.id];
@@ -1691,9 +1697,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         beforeBalance: available,
         afterBalance: available - 1,
         referenceType: 'single_send',
-        referenceId: `single_${Date.now()}`,
+        referenceId: wamid,
         reason: `Single ${category} message dispatch to ${toPhone}`,
-        idempotencyKey: `idemp_single_${Date.now()}`,
+        idempotencyKey: `idemp_single_${wamid}`,
         timestamp: new Date().toISOString(),
         actorId: currentUser.id,
         actorEmail: currentUser.email
@@ -1702,19 +1708,63 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setLedger(l => [ledgerEntry, ...l]);
       return { ...prev, [currentCompany.id]: updated };
     });
+  };
 
-    const generatedWamid = `wamid.HBgL${Math.random().toString(36).substring(2, 10).toUpperCase()}`;
-    addAudit('WHATSAPP', 'OUTBOUND_MESSAGE_SENT', `Direct message sent to ${toPhone} consuming 1 ${category} credit. Meta WAMID: ${generatedWamid}`);
-    return { success: true, wamid: generatedWamid };
+  const availableCreditsFor = (category: CreditCategory) => {
+    const w = currentWallet;
+    return category === 'MARKETING'
+      ? (w.marketingTotal - w.marketingReserved - w.marketingConsumed)
+      : (w.utilityTotal - w.utilityReserved - w.utilityConsumed);
+  };
+
+  /** Sends a real text message through the WhatsApp Cloud API. Credits are only consumed if Meta accepts it. */
+  const sendTestOutboundMessage = async (
+    toPhone: string,
+    text: string,
+    category: CreditCategory = 'UTILITY'
+  ): Promise<{ success: boolean; error?: string; wamid?: string }> => {
+    const available = availableCreditsFor(category);
+    if (available < 1) {
+      return { success: false, error: `Insufficient ${category} credits. Available balance: ${available}.` };
+    }
+
+    let wamid: string;
+    try {
+      const sent = await sendServerWhatsAppMessage({ to: toPhone, type: 'text', text });
+      wamid = sent.wamid;
+    } catch (err: any) {
+      const error = err?.message || 'Message could not be sent.';
+      addAudit('WHATSAPP', 'OUTBOUND_MESSAGE_FAILED', `Direct message to ${toPhone} failed: ${error}`);
+      return { success: false, error };
+    }
+
+    consumeSingleSendCredit(toPhone, category, wamid);
+    addAudit('WHATSAPP', 'OUTBOUND_MESSAGE_SENT', `Direct message sent to ${toPhone} consuming 1 ${category} credit. Meta WAMID: ${wamid}`);
+    return { success: true, wamid };
   };
 
   const verifyWebhookConnection = async (companyId = currentCompany.id): Promise<{ success: boolean; message: string }> => {
-    const challengeCode = `hub_chal_${Math.random().toString(36).substring(2, 10)}`;
     const targetComp = companies.find(c => c.id === companyId) || currentCompany;
-    const verifyToken = wabaConfig.webhookVerifyToken || 'webcraft_verify_token_whatsapp';
-    
-    // Simulate real handshake verification delay
-    await new Promise(resolve => setTimeout(resolve, 600));
+    const verifyToken = (targetComp.webhookVerifyToken || wabaConfig.webhookVerifyToken || '').trim();
+
+    if (!verifyToken) {
+      return { success: false, message: 'Set a webhook verify token first (it must match WHATSAPP_WEBHOOK_VERIFY_TOKEN on the server).' };
+    }
+
+    // REAL handshake: call our own public webhook endpoint exactly like Meta does
+    // (GET ?hub.mode=subscribe&hub.verify_token=...&hub.challenge=...) and require the challenge echoed back.
+    const callbackUrl = `${window.location.origin}/api/webhooks/whatsapp`;
+    const handshake = await testWebhookHandshakeEndpoint(callbackUrl, verifyToken);
+    if (!handshake.success) {
+      addAudit(
+        'WHATSAPP',
+        'WEBHOOK_VERIFY_FAILED',
+        `Webhook handshake against ${callbackUrl} failed (HTTP ${handshake.statusCode}): ${handshake.message}`,
+        companyId,
+        targetComp.name
+      );
+      return { success: false, message: handshake.message };
+    }
 
     // Update company state
     setCompanies(prev => prev.map(c => c.id === companyId ? {
@@ -1735,14 +1785,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     addAudit(
       'WHATSAPP',
       'WEBHOOK_VERIFIED',
-      `Meta Cloud API webhook handshake verified successfully for ${targetComp.name} with verify token "${verifyToken}". Status: CONNECTED.`,
+      `Meta Cloud API webhook handshake verified successfully for ${targetComp.name} (HTTP ${handshake.statusCode}). Status: CONNECTED.`,
       companyId,
       targetComp.name
     );
 
     return {
       success: true,
-      message: `Webhook handshake successfully verified! Meta challenge (${challengeCode}) accepted. Status: CONNECTED.`
+      message: `Webhook handshake verified against ${callbackUrl}: the endpoint echoed the challenge. Remember to enter the same callback URL and verify token in the Meta developer portal.`
     };
   };
 
@@ -1948,73 +1998,115 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     addAudit('CAMPAIGN', 'CAMPAIGN_CANCELLED', `Cancelled campaign ${campaignId} and released reserved credits.`);
   };
 
-  const runCampaignSimulationStep = (campaignId: string) => {
-    setCampaigns(prev => prev.map(camp => {
-      if (camp.id !== campaignId) return camp;
-      if (camp.status === 'completed' || camp.status === 'cancelled' || camp.status === 'paused') return camp;
+  const dispatchingCampaignsRef = useRef<Set<string>>(new Set());
 
-      const queuedRecipients = camp.recipients.filter(r => r.status === 'queued');
-      if (queuedRecipients.length === 0) {
-        return { ...camp, status: 'completed', completedAt: new Date().toISOString() };
-      }
+  /**
+   * Dispatches the next chunk of queued recipients through the WhatsApp Cloud API.
+   * Outcomes are Meta's real per-recipient results; delivered/read counts arrive later via webhooks.
+   */
+  const dispatchCampaignBatch = async (campaignId: string): Promise<{ success: boolean; sent: number; failed: number; error?: string }> => {
+    const camp = campaigns.find(c => c.id === campaignId);
+    if (!camp) return { success: false, sent: 0, failed: 0, error: 'Campaign not found.' };
+    if (camp.status === 'completed' || camp.status === 'cancelled' || camp.status === 'paused') {
+      return { success: false, sent: 0, failed: 0, error: `Campaign is ${camp.status}.` };
+    }
+    if (dispatchingCampaignsRef.current.has(campaignId)) {
+      return { success: false, sent: 0, failed: 0, error: 'A batch for this campaign is already being dispatched.' };
+    }
 
-      const batchToProcess = queuedRecipients.slice(0, 5);
-      let newlySent = 0;
-      let newlyFailed = 0;
+    const queued = camp.recipients.filter(r => r.status === 'queued');
+    if (queued.length === 0) {
+      setCampaigns(prev => prev.map(c => c.id === campaignId ? { ...c, status: c.failedCount > 0 ? 'partially_failed' : 'completed', completedAt: new Date().toISOString() } : c));
+      return { success: true, sent: 0, failed: 0 };
+    }
 
-      const updatedRecipients = camp.recipients.map(r => {
-        if (batchToProcess.some(b => b.id === r.id)) {
-          const isSuccess = Math.random() > 0.08;
-          if (isSuccess) {
-            newlySent++;
-            return {
-              ...r,
-              status: 'delivered' as const,
-              wabaMessageId: `wamid.HBgL${Math.random().toString(36).substring(2, 10).toUpperCase()}`,
-              whatsapp_message_id: `wamid.HBgL${Math.random().toString(36).substring(2, 10).toUpperCase()}`,
-              sentAt: new Date().toISOString(),
-              deliveredAt: new Date().toISOString()
-            };
-          } else {
-            newlyFailed++;
-            return {
-              ...r,
-              status: 'failed' as const,
-              errorCode: '131026',
-              errorMessage: 'Message undeliverable to target number'
-            };
-          }
-        }
-        return r;
+    const batch = queued.slice(0, Math.min(camp.batchSize || 50, 50));
+    const batchIds = new Set(batch.map(r => r.id));
+    const template = templates.find(t => t.id === camp.templateId);
+    const metaTemplateName = template?.whatsapp_template_name || template?.name || camp.templateName;
+    const variableCount = template?.variablesCount ?? 0;
+    const pickVariables = (vars: Record<string, string>) => {
+      const out: Record<string, string> = {};
+      for (let i = 1; i <= variableCount; i++) out[String(i)] = vars?.[String(i)] ?? '';
+      return out;
+    };
+
+    dispatchingCampaignsRef.current.add(campaignId);
+    setCampaigns(prev => prev.map(c => c.id !== campaignId ? c : {
+      ...c,
+      status: 'processing',
+      recipients: c.recipients.map(r => batchIds.has(r.id) ? { ...r, status: 'processing' as const } : r)
+    }));
+
+    let apiResults: Array<{ recipientId: string; success: boolean; wamid?: string; error?: string; errorCode?: number }> = [];
+    let batchError: string | undefined;
+    try {
+      const res = await sendServerCampaignBatch({
+        recipients: batch.map(r => ({ id: r.id, contactId: r.contactId, phone: r.phone, variables: pickVariables(r.variables) })),
+        templateName: metaTemplateName,
+        languageCode: template?.language || 'en_US'
       });
+      apiResults = res.results;
+    } catch (err: any) {
+      batchError = err?.message || 'Campaign batch request failed.';
+    } finally {
+      dispatchingCampaignsRef.current.delete(campaignId);
+    }
 
-      if (newlySent > 0) {
-        commitCredits(camp.companyId, camp.category, newlySent, camp.id, `Batch sent confirmed for campaign ${camp.name}`);
-      }
+    const nowIso = new Date().toISOString();
 
-      if (newlyFailed > 0) {
-        refundCredits(camp.companyId, camp.category, newlyFailed, camp.id, `Automatic refund for failed recipients in ${camp.name}`);
-      }
+    if (batchError) {
+      // Nothing was confirmed by Meta: put the recipients back in the queue so they can be retried.
+      setCampaigns(prev => prev.map(c => c.id !== campaignId ? c : {
+        ...c,
+        recipients: c.recipients.map(r => batchIds.has(r.id) ? { ...r, status: 'queued' as const } : r)
+      }));
+      addAudit('CAMPAIGN', 'CAMPAIGN_BATCH_ERROR', `Batch for campaign ${camp.name} failed before Meta confirmed any message: ${batchError}`);
+      return { success: false, sent: 0, failed: 0, error: batchError };
+    }
 
-      const totalSent = camp.sentCount + newlySent;
-      const totalFailed = camp.failedCount + newlyFailed;
-      const allDone = updatedRecipients.every(r => r.status !== 'queued');
+    const byId = new Map(apiResults.map(r => [String(r.recipientId), r]));
+    const isOk = (id: string) => Boolean(byId.get(id)?.success && byId.get(id)?.wamid);
+    const sent = batch.filter(r => isOk(r.id)).length;
+    const failed = batch.length - sent;
 
+    if (sent > 0) commitCredits(camp.companyId, camp.category, sent, camp.id, `Batch sent confirmed for campaign ${camp.name}`);
+    if (failed > 0) refundCredits(camp.companyId, camp.category, failed, camp.id, `Automatic refund for failed recipients in ${camp.name}`);
+
+    setCampaigns(prev => prev.map(c => {
+      if (c.id !== campaignId) return c;
+      const recipients = c.recipients.map(r => {
+        if (!batchIds.has(r.id)) return r;
+        const out = byId.get(r.id);
+        if (out?.success && out.wamid) {
+          return { ...r, status: 'sent' as const, wabaMessageId: out.wamid, whatsapp_message_id: out.wamid, sentAt: nowIso, errorCode: undefined, errorMessage: undefined };
+        }
+        return {
+          ...r,
+          status: 'failed' as const,
+          errorCode: out?.errorCode !== undefined ? String(out.errorCode) : undefined,
+          errorMessage: out?.error || 'Meta returned no result for this recipient.',
+          retryCount: r.retryCount + 1
+        };
+      });
+      const totalFailed = c.failedCount + failed;
+      const allDone = recipients.every(r => r.status !== 'queued' && r.status !== 'processing');
       return {
-        ...camp,
+        ...c,
         status: allDone ? (totalFailed > 0 ? 'partially_failed' : 'completed') : 'processing',
-        sentCount: totalSent,
-        deliveredCount: camp.deliveredCount + newlySent,
-        readCount: camp.readCount + Math.floor(newlySent * 0.7),
+        sentCount: c.sentCount + sent,
         failedCount: totalFailed,
-        creditsConsumed: camp.creditsConsumed + newlySent,
-        consumed_credits: (camp.consumed_credits || 0) + newlySent,
-        creditsRefunded: camp.creditsRefunded + newlyFailed,
-        released_credits: (camp.released_credits || 0) + newlyFailed,
-        recipients: updatedRecipients,
-        completedAt: allDone ? new Date().toISOString() : undefined
+        creditsConsumed: c.creditsConsumed + sent,
+        consumed_credits: (c.consumed_credits || 0) + sent,
+        creditsRefunded: c.creditsRefunded + failed,
+        released_credits: (c.released_credits || 0) + failed,
+        recipients,
+        completedAt: allDone ? nowIso : c.completedAt
       };
     }));
+
+    addAudit('CAMPAIGN', 'CAMPAIGN_BATCH_DISPATCHED', `Campaign ${camp.name}: ${sent} accepted by Meta, ${failed} failed.`);
+    return { success: true, sent, failed };
   };
 
   // Contacts
@@ -2130,19 +2222,71 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // Live Chat
-  const sendChatMessage = (conversationId: string, content: string, templateId?: string) => {
+  const sendChatMessage = async (
+    conversationId: string,
+    content: string,
+    templateId?: string
+  ): Promise<{ success: boolean; error?: string; wamid?: string }> => {
     const conv = conversations.find(c => c.id === conversationId);
-    if (!conv) return;
+    if (!conv) return { success: false, error: 'Conversation not found.' };
 
     const template = templateId ? templates.find(t => t.id === templateId) : null;
     const category: CreditCategory = template?.category === 'MARKETING' ? 'MARKETING' : 'UTILITY';
 
-    const deduction = sendTestOutboundMessage(conv.contactPhone, content, category);
-    if (!deduction.success) {
-      console.warn(`Message dispatch failed: ${deduction.error}`);
-      addAudit('WHATSAPP', 'MESSAGE_DISPATCH_FAILED', `Failed to send to ${conv.contactPhone}: ${deduction.error}`);
-      return;
+    const fail = (error: string) => {
+      console.warn(`Message dispatch failed: ${error}`);
+      addAudit('WHATSAPP', 'MESSAGE_DISPATCH_FAILED', `Failed to send to ${conv.contactPhone}: ${error}`);
+      const failedMsg: ChatMessage = {
+        id: `msg_failed_${Date.now()}`,
+        conversationId,
+        companyId: currentCompany.id,
+        direction: 'outgoing',
+        senderType: 'AGENT',
+        senderName: currentUser.name,
+        senderId: currentUser.id,
+        content,
+        templateId,
+        deliveryStatus: 'failed',
+        errorCode: error,
+        timestamp: new Date().toISOString()
+      } as ChatMessage;
+      setMessages(prev => ({ ...prev, [conversationId]: [...(prev[conversationId] || []), failedMsg] }));
+      return { success: false, error };
+    };
+
+    const digits = conv.contactPhone.replace(/[^0-9]/g, '');
+    const contact = contacts.find(c => c.id === conv.contactId) || contacts.find(c => c.phone.replace(/[^0-9]/g, '') === digits);
+    if (contact?.consentStatus === 'OPTED_OUT') {
+      return fail('This contact has opted out of WhatsApp messages.');
     }
+
+    const available = availableCreditsFor(category);
+    if (available < 1) return fail(`Insufficient ${category} credits. Available balance: ${available}.`);
+
+    let wamid: string;
+    try {
+      if (template) {
+        if ((template.variablesCount || 0) > 0 || template.headerType === 'IMAGE' || template.headerType === 'DOCUMENT') {
+          return fail('This template needs variable values or a media header. Send it from a campaign, or use a template without placeholders.');
+        }
+        const sent = await sendServerWhatsAppMessage({
+          to: conv.contactPhone,
+          type: 'template',
+          template: {
+            name: template.whatsapp_template_name || template.name,
+            language: { code: template.language || 'en_US' }
+          }
+        });
+        wamid = sent.wamid;
+      } else {
+        const sent = await sendServerWhatsAppMessage({ to: conv.contactPhone, type: 'text', text: content });
+        wamid = sent.wamid;
+      }
+    } catch (err: any) {
+      return fail(err?.message || 'Message could not be sent.');
+    }
+
+    consumeSingleSendCredit(conv.contactPhone, category, wamid);
 
     const newMsg: ChatMessage = {
       id: `msg_${Date.now()}`,
@@ -2155,8 +2299,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       content,
       templateId,
       deliveryStatus: 'sent',
-      wabaMessageId: `wamid.HBgL${Math.random().toString(36).substring(2, 10).toUpperCase()}`,
-      whatsapp_message_id: `wamid.HBgL${Math.random().toString(36).substring(2, 10).toUpperCase()}`,
+      wabaMessageId: wamid,
+      whatsapp_message_id: wamid,
       timestamp: new Date().toISOString()
     };
 
@@ -2195,8 +2339,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       content,
       template_id: templateId,
       delivery_status: 'sent',
-      waba_message_id: newMsg.wabaMessageId,
-      whatsapp_message_id: newMsg.whatsapp_message_id,
+      waba_message_id: wamid,
+      whatsapp_message_id: wamid,
       timestamp: newMsg.timestamp,
       is_internal_note: false
     });
@@ -2216,19 +2360,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       tags: conv.tags
     });
 
-    setTimeout(() => {
-      setMessages(prev => ({
-        ...prev,
-        [conversationId]: (prev[conversationId] || []).map(m => m.id === newMsg.id ? { ...m, deliveryStatus: 'delivered' } : m)
-      }));
-    }, 1200);
+    addAudit('WHATSAPP', 'OUTBOUND_MESSAGE_SENT', `Message sent to ${conv.contactPhone}. Meta WAMID: ${wamid}`);
 
-    setTimeout(() => {
-      setMessages(prev => ({
-        ...prev,
-        [conversationId]: (prev[conversationId] || []).map(m => m.id === newMsg.id ? { ...m, deliveryStatus: 'read' } : m)
-      }));
-    }, 2800);
+    // NOTE: "delivered" / "read" ticks are NOT faked. They arrive from Meta's webhook status events
+    // (polled via /api/whatsapp/inbound-events) and are applied by simulateIncomingWebhook('STATUS_UPDATE').
+    return { success: true, wamid };
   };
 
   const processedMessageIdsRef = useRef<Set<string>>(new Set());
@@ -2254,23 +2390,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (isMatch) {
         const reply = rule.replyText || rule.response_text || 'Thank you for reaching out! An agent will respond shortly.';
-        const botMsg: ChatMessage = {
-          id: `bot_${Date.now()}`,
-          conversationId: convId,
-          companyId: currentCompany.id,
-          direction: 'outgoing',
-          senderType: 'BOT',
-          senderName: `${rule.name} (Bot)`,
-          senderId: rule.id,
-          content: reply,
-          deliveryStatus: 'delivered',
-          wabaMessageId: `wamid.BOT${Math.random().toString(36).substring(2, 8).toUpperCase()}`,
-          whatsapp_message_id: `wamid.BOT${Math.random().toString(36).substring(2, 8).toUpperCase()}`,
-          timestamp: new Date().toISOString(),
-          isInternalNote: false
-        };
 
-        setTimeout(() => {
+        setTimeout(async () => {
+          let wamid: string | undefined;
+          try {
+            const sent = await sendServerWhatsAppMessage({
+              to: phone.replace(/[^0-9]/g, ''),
+              type: 'text',
+              text: reply
+            });
+            wamid = sent.wamid;
+          } catch (err: any) {
+            addAudit('WHATSAPP', 'BOT_REPLY_FAILED', `Bot rule "${rule.name}" could not reply to ${phone}: ${err?.message || 'send failed'}`);
+          }
+
+          const botMsg: ChatMessage = {
+            id: wamid || `bot_failed_${Date.now()}`,
+            conversationId: convId,
+            companyId: currentCompany.id,
+            direction: 'outgoing',
+            senderType: 'BOT',
+            senderName: `${rule.name} (Bot)`,
+            senderId: rule.id,
+            content: reply,
+            deliveryStatus: wamid ? 'sent' : 'failed',
+            wabaMessageId: wamid,
+            whatsapp_message_id: wamid,
+            timestamp: new Date().toISOString(),
+            isInternalNote: false
+          } as ChatMessage;
+
           setMessages(prev => {
             const list = prev[convId] || [];
             const next = { ...prev, [convId]: [...list, botMsg] };
@@ -2287,16 +2436,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             return updated;
           });
           setBotRules(prev => prev.map(r => r.id === rule.id ? { ...r, hitCount: (r.hitCount || 0) + 1 } : r));
-
-          sendServerWhatsAppMessage(
-            {
-              to: phone.replace(/[^0-9]/g, ''),
-              type: 'text',
-              text: reply
-            },
-            wabaConfig.phoneNumberId,
-            wabaConfig.accessToken
-          ).catch(() => {});
         }, 700);
 
         break;
@@ -2789,7 +2928,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         pauseCampaign,
         resumeCampaign,
         cancelCampaign,
-        runCampaignSimulationStep,
+        dispatchCampaignBatch,
         contacts,
         groups,
         importContacts,

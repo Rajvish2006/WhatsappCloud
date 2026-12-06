@@ -82,12 +82,15 @@ export const LiveChatHub: React.FC = () => {
     return true;
   });
 
-  const handleSendMessage = (e: React.FormEvent) => {
+  const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!replyInput.trim() || !activeConv) return;
-    sendChatMessage(activeConv.id, replyInput.trim(), selectedTemplateId || undefined);
+    const text = replyInput.trim();
+    const tplId = selectedTemplateId || undefined;
     setReplyInput('');
     setSelectedTemplateId('');
+    // Failures are shown as a red "failed" bubble in the thread and recorded in the audit log.
+    await sendChatMessage(activeConv.id, text, tplId);
   };
 
   const handleAddNote = (e: React.FormEvent) => {

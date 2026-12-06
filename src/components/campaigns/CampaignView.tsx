@@ -35,7 +35,7 @@ export const CampaignView: React.FC<CampaignViewProps> = ({ initialCreateMode = 
     pauseCampaign,
     resumeCampaign,
     cancelCampaign,
-    runCampaignSimulationStep
+    dispatchCampaignBatch
   } = useApp();
 
   const [isCreating, setIsCreating] = useState(initialCreateMode);
@@ -67,6 +67,11 @@ export const CampaignView: React.FC<CampaignViewProps> = ({ initialCreateMode = 
 
     if (avail < required) {
       setSendErrorMessage(`Insufficient ${campaignCategory} credits. Required: ${required}, Available: ${avail}`);
+      return;
+    }
+
+    if ((selectedTemplate.variablesCount || 0) > 1) {
+      setSendErrorMessage(`This template has ${selectedTemplate.variablesCount} placeholders, but quick send only fills {{1}}. Use the campaign wizard to map every placeholder.`);
       return;
     }
 
@@ -402,9 +407,12 @@ export const CampaignView: React.FC<CampaignViewProps> = ({ initialCreateMode = 
                     </div>
 
                     <div className="flex items-center space-x-2">
-                      {camp.status === 'processing' && (
+                      {(camp.status === 'processing' || camp.status === 'queued') && (
                         <button
-                          onClick={() => runCampaignSimulationStep(camp.id)}
+                          onClick={async () => {
+                            const r = await dispatchCampaignBatch(camp.id);
+                            if (!r.success && r.error) window.alert(`Batch not dispatched: ${r.error}`);
+                          }}
                           className="px-2.5 py-1 rounded bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 text-xs font-bold flex items-center space-x-1 cursor-pointer transition shadow-xs"
                           title="Dispatch next recipient batch through Meta WhatsApp Cloud API"
                         >

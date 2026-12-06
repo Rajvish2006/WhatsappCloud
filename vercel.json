@@ -1,24 +1,11 @@
 {
   "framework": "vite",
+  "functions": {
+    "api/[...path].ts": { "maxDuration": 30 }
+  },
   "rewrites": [
     {
-      "source": "/api/webhooks/whatsapp/:path*",
-      "destination": "/api/webhook"
-    },
-    {
-      "source": "/api/webhooks/whatsapp",
-      "destination": "/api/webhook"
-    },
-    {
-      "source": "/api/webhook/:path*",
-      "destination": "/api/webhook"
-    },
-    {
-      "source": "/api/webhook",
-      "destination": "/api/webhook"
-    },
-    {
-      "source": "/((?!api/.*).*)",
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ]

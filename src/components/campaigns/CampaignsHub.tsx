@@ -34,7 +34,7 @@ export const CampaignsHub: React.FC = () => {
     pauseCampaign,
     resumeCampaign,
     cancelCampaign,
-    runCampaignSimulationStep
+    dispatchCampaignBatch
   } = useApp();
 
   const [isWizardOpen, setIsWizardOpen] = useState(false);
@@ -75,17 +75,35 @@ export const CampaignsHub: React.FC = () => {
       return;
     }
 
-    const payloadRecipients = validContacts.map(c => ({
-      contactId: c.id,
-      phone: c.phone,
-      name: c.name,
-      variables: {
-        '1': c.name,
-        '2': 'HOLIDAY-VIP-30',
-        '3': 'FedEx Express',
-        '4': 'https://track.example.com'
+    // Resolve each {{n}} from the contact itself - never send placeholder/dummy values to real customers.
+    const resolveVariable = (c: any, field: string): string => {
+      if (field === 'name') return (c.name || '').trim();
+      if (field === 'phone') return (c.phone || '').trim();
+      if (field === 'email') return (c.email || '').trim();
+      return String(c.customAttributes?.[field] ?? '').trim();
+    };
+    const neededVars = selectedTemplate?.variablesCount || 0;
+    const payloadRecipients: Array<{ contactId: string; phone: string; name: string; variables: Record<string, string> }> = [];
+    const missingByField = new Map<string, number>();
+    for (const c of validContacts as any[]) {
+      const variables: Record<string, string> = {};
+      let complete = true;
+      for (let i = 1; i <= neededVars; i++) {
+        const field = variableMappings[String(i)] || 'name';
+        const value = resolveVariable(c, field);
+        if (!value) {
+          complete = false;
+          missingByField.set(field, (missingByField.get(field) || 0) + 1);
+        }
+        variables[String(i)] = value;
       }
-    }));
+      if (complete) payloadRecipients.push({ contactId: c.id, phone: c.phone, name: c.name, variables });
+    }
+    if (missingByField.size > 0) {
+      const detail = Array.from(missingByField.entries()).map(([f, n]) => `${n} contact(s) have no "${f}" value`).join('; ');
+      setWizardError(`Cannot launch: ${detail}. Add that attribute to your contacts or change the placeholder mapping, so no customer receives an empty or dummy value.`);
+      return;
+    }
 
     const result = createCampaign({
       companyId: '',
@@ -167,7 +185,7 @@ export const CampaignsHub: React.FC = () => {
             <span>Campaigns ({campaigns.length})</span>
           </h2>
           <span className="text-xs text-slate-400">
-            Click "Simulate Batch Tick" to advance live worker queues
+            Click "Dispatch Batch (Meta API)" to send the next chunk of queued recipients
           </span>
         </div>
 
@@ -203,12 +221,15 @@ export const CampaignsHub: React.FC = () => {
 
                   {/* Actions & Simulation Tick */}
                   <div className="flex items-center space-x-2">
-                    {camp.status === 'processing' && (
+                    {(camp.status === 'processing' || camp.status === 'queued') && (
                       <>
                         <button
-                          onClick={() => runCampaignSimulationStep(camp.id)}
+                          onClick={async () => {
+                            const r = await dispatchCampaignBatch(camp.id);
+                            if (!r.success && r.error) window.alert(`Batch not dispatched: ${r.error}`);
+                          }}
                           className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 text-xs font-semibold flex items-center space-x-1"
-                          title="Simulate processing the next batch chunk"
+                          title="Send the next batch of recipients through the Meta WhatsApp Cloud API"
                         >
                           <Play className="w-3.5 h-3.5" />
                           <span>Dispatch Batch (Meta API)</span>
@@ -489,8 +510,8 @@ export const CampaignsHub: React.FC = () => {
                         onChange={(e) => setVariableMappings({ ...variableMappings, '2': e.target.value })}
                         className="flex-1 bg-slate-900 border border-slate-700 rounded p-1.5 text-white"
                       >
-                        <option value="discount_code">Dynamic Discount Code (HOLIDAY-VIP-30)</option>
-                        <option value="order_id">Order Reference #</option>
+                        <option value="discount_code">Contact attribute: discount_code</option>
+                        <option value="order_id">Contact attribute: order_id</option>
                       </select>
                     </div>
                   </div>
