@@ -35,6 +35,7 @@ import {
   updateSupabaseCredentials
 } from '../lib/supabaseService';
 import { generateHardenedSecretToken } from '../lib/tokenUtils';
+import { supabase as authSupabase, getSupabaseConfig } from '../lib/supabase';
 import { 
   saveWhatsAppServerConfig, 
   verifyWhatsAppMetaConnection, 
@@ -666,6 +667,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const logout = () => {
     setImpersonationState({ isImpersonating: false });
     addAudit('AUTH', 'LOGOUT', `User ${currentUser.email} logged out of session`);
+    if (getSupabaseConfig().isConfigured) {
+      // Ends the Supabase session so the API token stops working for this browser.
+      authSupabase.auth.signOut().catch(() => {});
+    }
     setAuthView('login');
   };
 

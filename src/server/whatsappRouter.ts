@@ -31,6 +31,7 @@ import {
   buildTemplateBodyComponents,
   normalizePhone,
 } from './metaCloudApi';
+import { requireAuth } from './auth';
 
 // ============================================================================
 // SHARED TYPES & HELPERS
@@ -612,6 +613,11 @@ export function createApiRouter(): Router {
   router.get(webhookPaths, webhookGetHandler);
   router.post(webhookPaths, webhookPostHandler);
 
+  // ------------------------------------------------------------ auth gate
+  // Webhooks above are authenticated by Meta's HMAC signature. Every route below
+  // requires a valid Supabase session (Authorization: Bearer <access token>).
+  router.use(requireAuth);
+
   // ---------------------------------------------------------------- config
   router.get('/whatsapp/config', (_req: Request, res: Response) => {
     const config = getMetaConfig();
@@ -684,7 +690,7 @@ export function createApiRouter(): Router {
   // -------------------------------------------------------------- templates
   router.get('/whatsapp/templates', async (req: Request, res: Response) => {
     const clientWabaId = (req.query.wabaId as string | undefined)?.trim();
-    const clientAuth = req.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
+    const clientAuth = (req.headers['x-meta-access-token'] as string | undefined)?.trim();
     const overrides: any = {};
     if (clientWabaId) overrides.wabaId = clientWabaId;
     if (clientAuth && !clientAuth.includes('sample')) overrides.accessToken = clientAuth;
@@ -699,7 +705,7 @@ export function createApiRouter(): Router {
     if (!name || !category || !language || !components) {
       return res.status(400).json({ error: 'Missing required template fields (name, category, language, components)' });
     }
-    const clientAuth = (accessToken || req.headers.authorization?.replace(/^Bearer\s+/i, ''))?.trim();
+    const clientAuth = (accessToken || (req.headers['x-meta-access-token'] as string | undefined))?.trim();
     const overrides: any = {};
     if (wabaId && String(wabaId).trim()) overrides.wabaId = String(wabaId).trim();
     if (clientAuth && !clientAuth.includes('sample')) overrides.accessToken = clientAuth;

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { WebcraftLogo } from "../common/WebcraftLogo";
+import { supabase, getSupabaseConfig } from '../../lib/supabase';
 import { 
   Lock, 
   Mail, 
@@ -35,18 +36,36 @@ export const LoginPage: React.FC = () => {
   const [resetEmail, setResetEmail] = useState('');
   const [resetStatus, setResetStatus] = useState<string | null>(null);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const supabaseAuthEnabled = getSupabaseConfig().isConfigured;
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
     setIsLoading(true);
 
-    setTimeout(() => {
-      setIsLoading(false);
+    try {
+      // With Supabase configured the password is verified by Supabase Auth and the resulting
+      // session token authenticates every API call. Without it, only the local demo login exists.
+      if (supabaseAuthEnabled) {
+        const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+        if (error) {
+          setErrorMessage(error.message === 'Invalid login credentials' ? 'Invalid email or password.' : error.message);
+          return;
+        }
+      }
+
       const res = login(email, password);
       if (!res.success) {
-        setErrorMessage(res.error || 'Failed to authenticate');
+        if (supabaseAuthEnabled) await supabase.auth.signOut();
+        setErrorMessage(
+          supabaseAuthEnabled
+            ? 'Your sign-in worked, but no workspace user is linked to this email. Ask your administrator to add you.'
+            : (res.error || 'Failed to authenticate')
+        );
       }
-    }, 400);
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const handleResetSubmit = (e: React.FormEvent) => {

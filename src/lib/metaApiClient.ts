@@ -6,6 +6,26 @@
  * 3. Never throws raw HTML syntax errors like "Unexpected token 'T'".
  */
 
+import { supabase, getSupabaseConfig } from './supabase';
+
+/**
+ * fetch() for OUR OWN /api/* routes. Attaches the signed-in user's Supabase access token so the
+ * server can authenticate the call. Never used for graph.facebook.com or the public webhook handshake.
+ */
+async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers || {});
+  if (!headers.has('Authorization') && getSupabaseConfig().isConfigured) {
+    try {
+      const { data } = await supabase.auth.getSession();
+      const token = data?.session?.access_token;
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+    } catch {
+      /* no session available - the server will answer 401 */
+    }
+  }
+  return fetch(input, { ...init, headers });
+}
+
 export interface WhatsAppServerConfig {
   isConfigured: boolean;
   graphApiVersion: string;
@@ -236,7 +256,7 @@ export async function verifyDirectMetaGraphApi(credentials: {
  */
 export async function fetchWhatsAppServerConfig(): Promise<WhatsAppServerConfig> {
   try {
-    const res = await fetch('/api/whatsapp/config');
+    const res = await apiFetch('/api/whatsapp/config');
     const parsed = await safeParseResponse(res);
     if (!res.ok || !parsed.isJson) {
       return {
@@ -280,11 +300,11 @@ export async function fetchServerTemplates(after?: string, fallbackWabaId?: stri
 
     const headers: Record<string, string> = {};
     if (fallbackToken && !fallbackToken.includes('sample')) {
-      headers['Authorization'] = `Bearer ${fallbackToken}`;
+      headers['X-Meta-Access-Token'] = fallbackToken;
     }
 
     const url = `/api/whatsapp/templates${params.toString() ? `?${params.toString()}` : ''}`;
-    const res = await fetch(url, { headers });
+    const res = await apiFetch(url, { headers });
     const parsed = await safeParseResponse(res);
 
     if (res.ok && parsed.isJson && parsed.data?.templates) {
@@ -343,7 +363,7 @@ export async function createServerTemplate(templateData: {
   components: any[];
 }, fallbackWabaId?: string, fallbackToken?: string): Promise<any> {
   try {
-    const res = await fetch('/api/whatsapp/templates', {
+    const res = await apiFetch('/api/whatsapp/templates', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(templateData),
@@ -382,7 +402,7 @@ export async function createServerTemplate(templateData: {
  */
 export async function fetchServerPhoneNumbers(fallbackWabaId?: string, fallbackToken?: string): Promise<any[]> {
   try {
-    const res = await fetch('/api/whatsapp/phone-numbers');
+    const res = await apiFetch('/api/whatsapp/phone-numbers');
     const parsed = await safeParseResponse(res);
     if (res.ok && parsed.isJson && parsed.data?.phoneNumbers) {
       return parsed.data.phoneNumbers;
@@ -427,7 +447,7 @@ export async function sendServerWhatsAppMessage(params: {
 }, _fallbackPhoneId?: string, _fallbackToken?: string): Promise<{ success: boolean; wamid: string; data: any; errorCode?: number }> {
   let res: Response;
   try {
-    res = await fetch('/api/whatsapp/messages/send', {
+    res = await apiFetch('/api/whatsapp/messages/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
@@ -478,7 +498,7 @@ export async function sendServerCampaignBatch(params: {
 }> {
   let res: Response;
   try {
-    res = await fetch('/api/whatsapp/campaigns/send-batch', {
+    res = await apiFetch('/api/whatsapp/campaigns/send-batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
@@ -506,7 +526,7 @@ export async function fetchServerWebhookEvents(): Promise<{
   events: WebhookEventRecord[];
 }> {
   try {
-    const res = await fetch('/api/whatsapp/webhook-events');
+    const res = await apiFetch('/api/whatsapp/webhook-events');
     const parsed = await safeParseResponse(res);
     if (res.ok && parsed.isJson) {
       return parsed.data;
@@ -540,7 +560,7 @@ export async function fetchInboundWebhookEvents(since?: string): Promise<Inbound
     const url = since
       ? `/api/whatsapp/inbound-events?since=${encodeURIComponent(since)}`
       : '/api/whatsapp/inbound-events';
-    const res = await fetch(url);
+    const res = await apiFetch(url);
     const parsed = await safeParseResponse(res);
     if (res.ok && parsed.isJson && parsed.data?.success) {
       return parsed.data;
@@ -567,7 +587,7 @@ export async function simulateInboundWebhookMessage(
   text: string
 ): Promise<{ success: boolean; message: string; inboundMessage?: any }> {
   try {
-    const res = await fetch('/api/whatsapp/simulate-inbound', {
+    const res = await apiFetch('/api/whatsapp/simulate-inbound', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ phone, name, text }),
@@ -591,7 +611,7 @@ export async function testServerVerifyToken(verifyToken: string): Promise<{
   message: string;
 }> {
   try {
-    const res = await fetch('/api/whatsapp/test-handshake', {
+    const res = await apiFetch('/api/whatsapp/test-handshake', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ verifyToken }),
@@ -627,7 +647,7 @@ export async function saveWhatsAppServerConfig(config: {
   phoneNumberId: string;
 }> {
   try {
-    const res = await fetch('/api/whatsapp/config', {
+    const res = await apiFetch('/api/whatsapp/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config),
@@ -673,7 +693,7 @@ export async function verifyWhatsAppMetaConnection(credentials?: {
 
   // 1. Try Backend Server Proxy first
   try {
-    const res = await fetch('/api/whatsapp/verify-connection', {
+    const res = await apiFetch('/api/whatsapp/verify-connection', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(credentials || {}),
@@ -724,7 +744,7 @@ export async function registerWhatsAppPhoneNumberWithPin(
 
   // 1. Try Backend Server Proxy first
   try {
-    const res = await fetch('/api/whatsapp/register-pin', {
+    const res = await apiFetch('/api/whatsapp/register-pin', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pin: cleanPin, ...credentials }),
@@ -803,7 +823,7 @@ export async function updateWhatsAppDisplayName(
 
   // 1. Try Backend Server Proxy first
   try {
-    const res = await fetch('/api/whatsapp/display-name', {
+    const res = await apiFetch('/api/whatsapp/display-name', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ displayName, pin, ...credentials }),
