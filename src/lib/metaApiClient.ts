@@ -2,7 +2,7 @@
  * Client API utility to communicate with WhatsApp Cloud API.
  * Features dual-mode support:
  * 1. Uses backend proxy (/api/whatsapp/...) when running on Express/full-stack runtime.
- * 2. Seamlessly falls back to direct Meta Graph API (graph.facebook.com) when deployed on static/Vercel environments.
+ * 2. All Meta calls happen on the server; the browser never holds or sends a Meta access token.
  * 3. Never throws raw HTML syntax errors like "Unexpected token 'T'".
  */
 
@@ -35,6 +35,8 @@ export interface WhatsAppServerConfig {
   appSecretConfigured: boolean;
   accessTokenConfigured: boolean;
   callbackUrl: string;
+  /** true when the server itself sends bot auto-replies (the browser must not) */
+  serverBotEnabled?: boolean;
 }
 
 export interface ServerMetaTemplate {
@@ -158,100 +160,6 @@ export function mapMetaClientError(errorObj: any): { code: number; message: stri
 }
 
 /**
- * Direct Client Call to Meta Graph API
- * Works on any hosting platform (Vercel, Static, Cloud Run) regardless of backend server status.
- */
-export async function verifyDirectMetaGraphApi(credentials: {
-  accessToken: string;
-  phoneNumberId?: string;
-  wabaId?: string;
-  graphApiVersion?: string;
-}): Promise<MetaVerificationResult> {
-  const token = credentials.accessToken?.trim();
-  const phoneId = credentials.phoneNumberId?.trim();
-  const wabaId = credentials.wabaId?.trim();
-  const version = credentials.graphApiVersion?.trim() || 'v22.0';
-
-  if (!token || token.includes('sample_permanent_token')) {
-    return {
-      success: false,
-      error: 'Please enter a valid Meta Permanent Access Token starting with EAAG...',
-      recommendation: 'Generate a System User access token in Meta Business Manager.',
-    };
-  }
-
-  try {
-    let phoneData: any = null;
-    let wabaData: any = null;
-
-    // 1. Verify Phone Number ID via Meta Graph API
-    if (phoneId) {
-      const phoneUrl = `https://graph.facebook.com/${version}/${phoneId}?fields=id,verified_name,display_phone_number,quality_rating,code_verification_status`;
-      const phoneRes = await fetch(phoneUrl, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const parsed = await safeParseResponse(phoneRes);
-
-      if (!phoneRes.ok || !parsed.isJson) {
-        const mapped = mapMetaClientError(parsed.data?.error || { code: phoneRes.status, message: parsed.text });
-        return {
-          success: false,
-          errorCode: mapped.code,
-          error: `Phone Number ID check failed: ${mapped.message}`,
-          recommendation: mapped.recommendation,
-        };
-      }
-
-      phoneData = {
-        id: parsed.data.id || phoneId,
-        verifiedName: parsed.data.verified_name || 'Verified WhatsApp Business',
-        displayPhoneNumber: parsed.data.display_phone_number || phoneId,
-        qualityRating: parsed.data.quality_rating || 'GREEN',
-        codeVerificationStatus: parsed.data.code_verification_status || 'VERIFIED',
-      };
-    }
-
-    // 2. Verify WABA ID via Meta Graph API
-    if (wabaId) {
-      const wabaUrl = `https://graph.facebook.com/${version}/${wabaId}?fields=id,name,timezone_id,currency`;
-      const wabaRes = await fetch(wabaUrl, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const parsed = await safeParseResponse(wabaRes);
-
-      if (wabaRes.ok && parsed.isJson) {
-        wabaData = {
-          id: parsed.data.id || wabaId,
-          name: parsed.data.name || 'WhatsApp Business Account',
-          timezone: parsed.data.timezone_id || 'Asia/Kolkata',
-          currency: parsed.data.currency || 'INR',
-        };
-      } else if (!phoneId) {
-        const mapped = mapMetaClientError(parsed.data?.error || { code: wabaRes.status, message: parsed.text });
-        return {
-          success: false,
-          errorCode: mapped.code,
-          error: `WABA ID check failed: ${mapped.message}`,
-          recommendation: mapped.recommendation,
-        };
-      }
-    }
-
-    return {
-      success: true,
-      phoneNumber: phoneData,
-      waba: wabaData,
-    };
-  } catch (err: any) {
-    return {
-      success: false,
-      error: `Network error connecting to Meta Graph API: ${err?.message || 'Unable to reach graph.facebook.com'}`,
-      recommendation: 'Check your internet connection and verify that graph.facebook.com is not blocked by adblockers.',
-    };
-  }
-}
-
-/**
  * Fetch server-side WhatsApp configuration metadata (safe for UI)
  */
 export async function fetchWhatsAppServerConfig(): Promise<WhatsAppServerConfig> {
@@ -288,7 +196,7 @@ export async function fetchWhatsAppServerConfig(): Promise<WhatsAppServerConfig>
 /**
  * Fetch real message templates from Meta Graph API
  */
-export async function fetchServerTemplates(after?: string, fallbackWabaId?: string, fallbackToken?: string): Promise<{
+export async function fetchServerTemplates(after?: string, fallbackWabaId?: string, _fallbackToken?: string): Promise<{
   templates: ServerMetaTemplate[];
   nextCursor?: string;
   error?: string;
@@ -298,13 +206,8 @@ export async function fetchServerTemplates(after?: string, fallbackWabaId?: stri
     if (after) params.append('after', after);
     if (fallbackWabaId) params.append('wabaId', fallbackWabaId);
 
-    const headers: Record<string, string> = {};
-    if (fallbackToken && !fallbackToken.includes('sample')) {
-      headers['X-Meta-Access-Token'] = fallbackToken;
-    }
-
     const url = `/api/whatsapp/templates${params.toString() ? `?${params.toString()}` : ''}`;
-    const res = await apiFetch(url, { headers });
+    const res = await apiFetch(url);
     const parsed = await safeParseResponse(res);
 
     if (res.ok && parsed.isJson && parsed.data?.templates) {
@@ -318,39 +221,10 @@ export async function fetchServerTemplates(after?: string, fallbackWabaId?: stri
       console.warn('Server template proxy error:', parsed.data.error);
     }
   } catch (err) {
-    console.warn('Backend proxy templates fetch failed, checking direct Meta API:', err);
+    console.warn('Templates fetch failed:', err);
   }
 
-  // Direct Meta Graph API Fallback
-  if (fallbackWabaId && fallbackToken && !fallbackToken.includes('sample')) {
-    try {
-      const metaUrl = `https://graph.facebook.com/v22.0/${fallbackWabaId}/message_templates?fields=id,name,status,category,language,components,rejected_reason&limit=100`;
-      const metaRes = await fetch(metaUrl, {
-        headers: { Authorization: `Bearer ${fallbackToken}` },
-      });
-      const parsed = await safeParseResponse(metaRes);
-      if (metaRes.ok && parsed.isJson) {
-        return {
-          templates: parsed.data.data || [],
-          nextCursor: parsed.data.paging?.cursors?.after,
-        };
-      }
-      if (!metaRes.ok && parsed.data?.error?.message) {
-        return {
-          templates: [],
-          error: parsed.data.error.message,
-        };
-      }
-    } catch (e: any) {
-      console.warn('Direct Meta templates fetch failed:', e);
-      return {
-        templates: [],
-        error: e.message || 'Direct Meta templates connection failed.',
-      };
-    }
-  }
-
-  return { templates: [] };
+  return { templates: [], error: 'Could not load templates from the server. Check that you are signed in and WhatsApp credentials are saved.' };
 }
 
 /**
@@ -361,7 +235,7 @@ export async function createServerTemplate(templateData: {
   category: 'MARKETING' | 'UTILITY' | 'AUTHENTICATION';
   language: string;
   components: any[];
-}, fallbackWabaId?: string, fallbackToken?: string): Promise<any> {
+}, _fallbackWabaId?: string, _fallbackToken?: string): Promise<any> {
   try {
     const res = await apiFetch('/api/whatsapp/templates', {
       method: 'POST',
@@ -372,35 +246,16 @@ export async function createServerTemplate(templateData: {
     if (res.ok && parsed.isJson) {
       return parsed.data;
     }
-  } catch (err) {
-    console.warn('Backend template creation failed, attempting direct Meta API:', err);
+    throw new Error(parsed.data?.error || `Template creation failed (HTTP ${res.status}).`);
+  } catch (err: any) {
+    throw new Error(err?.message || 'Unable to reach the WhatsApp template service.');
   }
-
-  // Direct Meta Graph API Fallback
-  if (fallbackWabaId && fallbackToken && !fallbackToken.includes('sample')) {
-    const metaUrl = `https://graph.facebook.com/v22.0/${fallbackWabaId}/message_templates`;
-    const metaRes = await fetch(metaUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${fallbackToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(templateData),
-    });
-    const parsed = await safeParseResponse(metaRes);
-    if (metaRes.ok && parsed.isJson) {
-      return parsed.data;
-    }
-    throw new Error(parsed.data?.error?.message || 'Meta template creation failed.');
-  }
-
-  throw new Error('Unable to connect to WhatsApp template service. Check your credentials.');
 }
 
 /**
  * Fetch registered phone numbers for the WABA
  */
-export async function fetchServerPhoneNumbers(fallbackWabaId?: string, fallbackToken?: string): Promise<any[]> {
+export async function fetchServerPhoneNumbers(_fallbackWabaId?: string, _fallbackToken?: string): Promise<any[]> {
   try {
     const res = await apiFetch('/api/whatsapp/phone-numbers');
     const parsed = await safeParseResponse(res);
@@ -408,20 +263,7 @@ export async function fetchServerPhoneNumbers(fallbackWabaId?: string, fallbackT
       return parsed.data.phoneNumbers;
     }
   } catch (err) {
-    console.warn('Backend phone-numbers proxy unavailable, trying direct Meta API:', err);
-  }
-
-  if (fallbackWabaId && fallbackToken && !fallbackToken.includes('sample')) {
-    try {
-      const metaUrl = `https://graph.facebook.com/v22.0/${fallbackWabaId}/phone_numbers?fields=id,verified_name,display_phone_number,quality_rating,code_verification_status`;
-      const metaRes = await fetch(metaUrl, {
-        headers: { Authorization: `Bearer ${fallbackToken}` },
-      });
-      const parsed = await safeParseResponse(metaRes);
-      if (metaRes.ok && parsed.isJson) {
-        return parsed.data.data || [];
-      }
-    } catch {}
+    console.warn('Phone-numbers fetch failed:', err);
   }
 
   return [];
@@ -678,7 +520,6 @@ export async function saveWhatsAppServerConfig(config: {
 /**
  * Test & verify WhatsApp Cloud API connection live against Meta Graph API
  * Priority 1: Backend Express server (/api/whatsapp/verify-connection)
- * Priority 2: Direct Meta Graph API fallback (graph.facebook.com) if running on Vercel or proxy returns HTML
  */
 export async function verifyWhatsAppMetaConnection(credentials?: {
   accessToken?: string;
@@ -686,11 +527,6 @@ export async function verifyWhatsAppMetaConnection(credentials?: {
   wabaId?: string;
   graphApiVersion?: string;
 }): Promise<MetaVerificationResult> {
-  const token = credentials?.accessToken?.trim();
-  const phoneId = credentials?.phoneNumberId?.trim();
-  const wabaId = credentials?.wabaId?.trim();
-  const version = credentials?.graphApiVersion?.trim() || 'v22.0';
-
   // 1. Try Backend Server Proxy first
   try {
     const res = await apiFetch('/api/whatsapp/verify-connection', {
@@ -708,20 +544,10 @@ export async function verifyWhatsAppMetaConnection(credentials?: {
     console.warn('Backend verify proxy unreachable, falling back to direct Meta Graph API:', err);
   }
 
-  // 2. Direct Meta Graph API Fallback (Guaranteed to return JSON or structured Meta error)
-  if (token) {
-    return verifyDirectMetaGraphApi({
-      accessToken: token,
-      phoneNumberId: phoneId,
-      wabaId: wabaId,
-      graphApiVersion: version,
-    });
-  }
-
   return {
     success: false,
-    error: 'Access Token is required to verify Meta Graph API connection.',
-    recommendation: 'Please enter your Meta permanent System User token.',
+    error: 'Could not reach the server to verify the connection. Sign in again and retry.',
+    recommendation: 'Meta credentials are verified by the server, never directly from the browser.',
   };
 }
 
@@ -738,10 +564,6 @@ export async function registerWhatsAppPhoneNumberWithPin(
   }
 ): Promise<{ success: boolean; message: string; data?: any }> {
   const cleanPin = pin.replace(/\D/g, '').padStart(6, '0');
-  const token = credentials?.accessToken?.trim();
-  const phoneId = credentials?.phoneNumberId?.trim();
-  const version = credentials?.graphApiVersion?.trim() || 'v22.0';
-
   // 1. Try Backend Server Proxy first
   try {
     const res = await apiFetch('/api/whatsapp/register-pin', {
@@ -765,43 +587,10 @@ export async function registerWhatsAppPhoneNumberWithPin(
       };
     }
   } catch (err) {
-    console.warn('Backend register-pin proxy error, attempting direct Meta Graph API:', err);
+    console.warn('register-pin request failed:', err);
   }
 
-  // 2. Direct Meta Graph API Fallback (Guaranteed to talk to Meta)
-  if (token && phoneId && !token.includes('sample')) {
-    try {
-      const metaUrl = `https://graph.facebook.com/${version}/${phoneId}/register`;
-      const metaRes = await fetch(metaUrl, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          messaging_product: 'whatsapp',
-          pin: cleanPin,
-        }),
-      });
-      const parsed = await safeParseResponse(metaRes);
-      if (metaRes.ok && parsed.isJson && (parsed.data?.success || parsed.data?.id)) {
-        return {
-          success: true,
-          message: 'Phone number registered successfully with 6-digit 2FA PIN!',
-          data: parsed.data,
-        };
-      }
-      const errorMsg = parsed.data?.error?.message || `Meta registration returned HTTP ${metaRes.status}`;
-      return { success: false, message: errorMsg, data: parsed.data };
-    } catch (e: any) {
-      return { success: false, message: e.message || 'Direct Meta Graph API registration failed.' };
-    }
-  }
-
-  return {
-    success: false,
-    message: 'Access Token and Phone Number ID are required to register with Meta.',
-  };
+  return { success: false, message: 'Registration failed: the server could not be reached.' };
 }
 
 /**
@@ -817,10 +606,6 @@ export async function updateWhatsAppDisplayName(
     graphApiVersion?: string;
   }
 ): Promise<{ success: boolean; message: string; data?: any }> {
-  const token = credentials?.accessToken?.trim();
-  const phoneId = credentials?.phoneNumberId?.trim();
-  const version = credentials?.graphApiVersion?.trim() || 'v22.0';
-
   // 1. Try Backend Server Proxy first
   try {
     const res = await apiFetch('/api/whatsapp/display-name', {
@@ -837,48 +622,10 @@ export async function updateWhatsAppDisplayName(
       };
     }
   } catch (err) {
-    console.warn('Backend display-name proxy error, checking direct Meta Graph API:', err);
+    console.warn('display-name request failed:', err);
   }
 
-  // 2. Direct Meta Graph API Fallback
-  if (token && phoneId && !token.includes('sample')) {
-    try {
-      const metaUrl = `https://graph.facebook.com/${version}/${phoneId}`;
-      const payload: any = {
-        messaging_product: 'whatsapp',
-        verified_name: displayName.trim(),
-      };
-      if (pin) {
-        payload.pin = pin.replace(/\D/g, '').padStart(6, '0');
-      }
-
-      const metaRes = await fetch(metaUrl, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-      });
-      const parsed = await safeParseResponse(metaRes);
-      if (metaRes.ok && parsed.isJson) {
-        return {
-          success: true,
-          message: `Display name '${displayName}' submitted to Meta successfully!`,
-          data: parsed.data,
-        };
-      }
-      const errorMsg = parsed.data?.error?.message || `Meta rejected display name update (HTTP ${metaRes.status})`;
-      return { success: false, message: errorMsg, data: parsed.data };
-    } catch (e: any) {
-      return { success: false, message: e.message || 'Direct Meta Graph API request failed.' };
-    }
-  }
-
-  return {
-    success: false,
-    message: 'Access Token and Phone Number ID are required to set Display Name.',
-  };
+  return { success: false, message: 'Display name update failed: the server could not be reached.' };
 }
 
 /**

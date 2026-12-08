@@ -43,6 +43,7 @@ import {
   fetchInboundWebhookEvents,
   simulateInboundWebhookMessage,
   sendServerWhatsAppMessage,
+  fetchWhatsAppServerConfig,
   sendServerCampaignBatch,
   testWebhookHandshakeEndpoint
 } from '../lib/metaApiClient';
@@ -1290,9 +1291,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const cleanVerifyToken = (credentials.webhookVerifyToken || '').trim();
     const cleanVersion = credentials.graphApiVersion || 'v22.0';
 
-    // 1. Update backend server runtime immediately (infrastructure secrets META_APP_ID/META_APP_SECRET remain strictly server-managed)
+    // 1. Store credentials on the server (token goes to server-only storage, never kept in the browser)
+    let serverSave: { success: boolean; message?: string } = { success: false, message: 'Server unreachable' };
     try {
-      await saveWhatsAppServerConfig({
+      serverSave = await saveWhatsAppServerConfig({
         accessToken: cleanToken,
         phoneNumberId: cleanPhoneId,
         wabaId: cleanWabaId,
@@ -1300,7 +1302,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         graphApiVersion: cleanVersion
       });
     } catch (err: any) {
-      console.warn('Backend server config update note:', err?.message);
+      serverSave = { success: false, message: err?.message || 'Server unreachable' };
+    }
+    if (!serverSave.success) {
+      return {
+        success: false,
+        message: serverSave.message || 'Credentials were not saved.',
+        error: serverSave.message || 'Credentials were not saved on the server.'
+      };
     }
 
     // 2. Validate live with Meta Graph API
@@ -1408,9 +1417,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     try {
       const activeWaba = wabaConfig.wabaId || currentCompany.wabaId;
-      const activeToken = wabaConfig.accessToken || currentCompany.accessToken;
-
-      const res = await fetchServerTemplates(undefined, activeWaba, activeToken);
+      const res = await fetchServerTemplates(undefined, activeWaba);
 
       if (res && res.error) {
         setBackgroundJobs(prev => prev.map(j => j.id === job.id ? { ...j, status: 'FAILED', progress: 100, completedAt: new Date().toISOString() } : j));
@@ -2372,10 +2379,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true, wamid };
   };
 
+  // When the server sends bot replies itself, the browser must not (would double-reply).
+  const serverBotEnabledRef = useRef<boolean>(false);
+  useEffect(() => {
+    let cancelled = false;
+    fetchWhatsAppServerConfig()
+      .then(cfg => { if (!cancelled) serverBotEnabledRef.current = Boolean(cfg.serverBotEnabled); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [currentCompany.id]);
+
   const processedMessageIdsRef = useRef<Set<string>>(new Set());
   const lastWebhookPollTimestampRef = useRef<string>(new Date(Date.now() - 3600000).toISOString());
 
   const checkAndTriggerBotRules = useCallback((convId: string, phone: string, text: string) => {
+    if (serverBotEnabledRef.current) return;
     const activeRules = botRules.filter(r => r.isActive);
     const lowerText = text.toLowerCase().trim();
 

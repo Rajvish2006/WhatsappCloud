@@ -55,7 +55,6 @@ CREATE TABLE IF NOT EXISTS public.companies (
     cached_credit_balance NUMERIC DEFAULT 0,
     waba_id TEXT,
     phone_number_id TEXT,
-    access_token TEXT,
     webhook_verify_token TEXT,
     graph_api_version TEXT DEFAULT 'v22.0',
     display_phone_number TEXT,
@@ -307,34 +306,17 @@ CREATE TABLE IF NOT EXISTS public.app_settings (
     blacklisted_phone_numbers TEXT,
     project_name TEXT DEFAULT 'OmniWABA',
     site_url TEXT DEFAULT 'https://whatsappcloud-virid.vercel.app',
-    meta_app_secret TEXT,
-    meta_app_id TEXT,
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 -- =========================================================================
--- Permissions: Grant Full Access and Disable RLS to allow seamless sync
+-- Security: tables are created ONLY. Do NOT disable Row Level Security or grant
+-- anon access. After creating tables run, in order:
+--   supabase/migrations/20261101_security_hardening.sql   (RLS policies)
+--   supabase/migrations/20261206_webhook_events.sql
+--   supabase/migrations/20261207_tenant_isolation.sql     (company_secrets, tenant helpers)
+-- Meta access tokens are stored server-side in public.company_secrets only.
 -- =========================================================================
-GRANT ALL ON SCHEMA public TO anon, authenticated, service_role;
-GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated, service_role;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated, service_role;
-GRANT ALL ON ALL ROUTINES IN SCHEMA public TO anon, authenticated, service_role;
-
--- Disable Row Level Security on all 14 tables
-ALTER TABLE IF EXISTS public.companies DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.users DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.contacts DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.contact_groups DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.templates DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.campaigns DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.messages DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.conversations DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.bot_rules DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.credit_wallets DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.credit_ledger DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.tenant_api_keys DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.audit_logs DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.app_settings DISABLE ROW LEVEL SECURITY;
 `;
 
 export const getSupabaseConfig = () => {
@@ -589,7 +571,6 @@ export async function pushAllDataToSupabase(payload: {
       cached_credit_balance: Number(c.cached_credit_balance || 0),
       waba_id: c.wabaId || c.wabaAccountId,
       phone_number_id: c.phoneNumberId,
-      access_token: c.accessToken,
       webhook_verify_token: c.webhookVerifyToken,
       graph_api_version: c.graphApiVersion || 'v22.0',
       display_phone_number: c.displayPhoneNumber,
@@ -993,8 +974,6 @@ export async function pushAllDataToSupabase(payload: {
       blacklisted_phone_numbers: payload.appSettings.blacklistedPhoneNumbers,
       project_name: payload.appSettings.projectName || 'OmniWABA',
       site_url: payload.appSettings.siteUrl || 'https://whatsappcloud-virid.vercel.app',
-      meta_app_secret: payload.appSettings.metaAppSecret,
-      meta_app_id: payload.appSettings.metaAppId,
       updated_at: new Date().toISOString()
     };
     const { error } = await supabase.from('app_settings').upsert(settingsRecord, { onConflict: 'id' });

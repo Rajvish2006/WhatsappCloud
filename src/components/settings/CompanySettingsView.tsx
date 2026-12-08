@@ -48,7 +48,7 @@ export const CompanySettingsView: React.FC = () => {
   const [eventOptOuts, setEventOptOuts] = useState(true);
   const [isVerifyingWebhook, setIsVerifyingWebhook] = useState(false);
   const [verifyFeedback, setVerifyFeedback] = useState<string | null>(null);
-  const [webhookSecret, setWebhookSecret] = useState(currentCompany.webhookVerifyToken || 'wc_sec_live_9f83b27e8a4d7c1e56b02f84');
+  const [webhookSecret, setWebhookSecret] = useState(currentCompany.webhookVerifyToken || '');
 
   // Hardened Tokens State
   const [showMasterSecret, setShowMasterSecret] = useState(false);
@@ -676,8 +676,8 @@ export const CompanySettingsView: React.FC = () => {
                 <div className="flex-1 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs font-mono text-slate-800 flex items-center justify-between">
                   <span>
                     {showMasterSecret 
-                      ? ((currentCompany as any).hardSecretToken || currentCompany.webhookVerifyToken || 'wc_sec_live_default_permanent_hardened_token') 
-                      : maskSecret((currentCompany as any).hardSecretToken || currentCompany.webhookVerifyToken || 'wc_sec_live_default_permanent_hardened_token', 8)
+                      ? ((currentCompany as any).hardSecretToken || currentCompany.webhookVerifyToken) 
+                      : maskSecret((currentCompany as any).hardSecretToken || currentCompany.webhookVerifyToken, 8)
                     }
                   </span>
                   <button

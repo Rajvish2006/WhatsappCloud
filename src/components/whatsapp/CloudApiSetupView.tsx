@@ -55,7 +55,7 @@ export const CloudApiSetupView: React.FC = () => {
   );
   const [wabaId, setWabaId] = useState(currentCompany.wabaId || wabaConfig.wabaId || '392817492049182');
   const [webhookVerifyToken, setWebhookVerifyToken] = useState(
-    currentCompany.webhookVerifyToken || wabaConfig.webhookVerifyToken || 'wc_sec_live_9f83b27e8a4d7c1e56b02f84'
+    currentCompany.webhookVerifyToken || wabaConfig.webhookVerifyToken || ''
   );
   const [graphApiVersion, setGraphApiVersion] = useState(currentCompany.graphApiVersion || wabaConfig.graphApiVersion || 'v22.0');
 
@@ -756,7 +756,7 @@ export const CloudApiSetupView: React.FC = () => {
                     type="text"
                     value={webhookVerifyToken}
                     onChange={(e) => setWebhookVerifyToken(e.target.value)}
-                    placeholder="webcraft_verify_token_whatsapp"
+                    placeholder="Generate a random token"
                     className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-slate-800 focus:outline-none focus:border-blue-500"
                   />
                   <p className="text-[11px] text-slate-400">
