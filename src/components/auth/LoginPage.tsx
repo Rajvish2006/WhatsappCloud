@@ -18,12 +18,9 @@ import {
 
 export const LoginPage: React.FC = () => {
   const { 
-    login, 
+    completeLogin, 
     loginThrottling, 
-    resetPassword, 
-    setAuthView,
-    simulateLoginAttempt,
-    users
+    simulateLoginAttempt
   } = useApp();
 
   const [email, setEmail] = useState("");
@@ -53,40 +50,42 @@ export const LoginPage: React.FC = () => {
     setIsLoading(true);
 
     try {
-      // With Supabase configured the password is verified by Supabase Auth and the resulting
-      // session token authenticates every API call. Without it, only the local demo login exists.
-      if (supabaseAuthEnabled) {
-        const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
-        if (error) {
-          simulateLoginAttempt(false); // count failed Supabase logins toward the lockout too
-          setErrorMessage(error.message === 'Invalid login credentials' ? 'Invalid email or password.' : error.message);
-          return;
-        }
+      if (!supabaseAuthEnabled) {
+        setErrorMessage('Sign-in is not configured: set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.');
+        return;
       }
-
-      const res = login(email, password);
+      const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+      if (error) {
+        simulateLoginAttempt(false); // failed logins count toward the lockout
+        setErrorMessage(error.message === 'Invalid login credentials' ? 'Invalid email or password.' : error.message);
+        return;
+      }
+      // Password verified by Supabase. Now load the workspace user + company from the server.
+      const res = await completeLogin();
       if (!res.success) {
-        if (supabaseAuthEnabled) await supabase.auth.signOut();
-        setErrorMessage(
-          supabaseAuthEnabled
-            ? 'Your sign-in worked, but no workspace user is linked to this email. Ask your administrator to add you.'
-            : (res.error || 'Failed to authenticate')
-        );
+        await supabase.auth.signOut();
+        setErrorMessage(res.error || 'Could not open your workspace.');
       }
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleResetSubmit = (e: React.FormEvent) => {
+  const handleResetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!resetEmail.trim()) return;
-    const ok = resetPassword(resetEmail.trim());
-    if (ok) {
-      setResetStatus(`Password reset instructions and cryptographic token sent to ${resetEmail}. Check your inbox.`);
-    } else {
-      setResetStatus(`No registered user found with email ${resetEmail}.`);
+    const target = resetEmail.trim();
+    if (!target) return;
+    if (!supabaseAuthEnabled) {
+      setResetStatus('Password reset is not available: sign-in is not configured.');
+      return;
     }
+    const { error } = await supabase.auth.resetPasswordForEmail(target, { redirectTo: window.location.origin });
+    // Same message either way, so the form can't be used to discover which emails have accounts.
+    setResetStatus(
+      error && /rate|limit/i.test(error.message)
+        ? 'Too many requests. Please wait a minute and try again.'
+        : `If an account exists for ${target}, a password reset link has been sent. Check your inbox.`
+    );
   };
 
   return (
@@ -104,7 +103,7 @@ export const LoginPage: React.FC = () => {
           Securely access your company dashboard, projects, and integrations.
         </p>
         <p className="mt-1 text-xs text-slate-500">
-          Unified authentication portal for Super Admins, Client Organizations, and Agents
+          Sign in with the account your administrator created for you
         </p>
       </div>
 
@@ -204,19 +203,6 @@ export const LoginPage: React.FC = () => {
             </button>
           </form>
 
-          {/* Link to Register Company Page */}
-          <div className="pt-3 border-t border-slate-100 text-center">
-            <p className="text-xs text-slate-600">
-              New client organization?{' '}
-              <button
-                type="button"
-                onClick={() => setAuthView('register_company')}
-                className="font-bold text-blue-600 hover:text-blue-700 underline cursor-pointer"
-              >
-                Create Company Account & Setup WABA
-              </button>
-            </p>
-          </div>
         </div>
 
         {/* Security Disclaimers Footer */}

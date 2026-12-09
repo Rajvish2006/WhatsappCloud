@@ -22,14 +22,9 @@ export const AuthAndPermissions: React.FC = () => {
     permissionMatrix,
     updatePermission,
     loginThrottling,
-    simulateLoginAttempt,
-    resetPassword,
     toggleCompanySuspension
   } = useApp();
 
-  const [testPasswordInput, setTestPasswordInput] = useState('');
-  const [resetEmailInput, setResetEmailInput] = useState(currentUser.email);
-  const [resetSuccessMessage, setResetSuccessMessage] = useState<string | null>(null);
   const [suspensionReasonInput, setSuspensionReasonInput] = useState('Terms of Service non-compliance / Audit hold');
 
   const permissionsList = [
@@ -53,22 +48,6 @@ export const AuthAndPermissions: React.FC = () => {
 
   const roles = ['SUPER_ADMIN', 'COMPANY_OWNER', 'ADMIN', 'AGENT'];
 
-  const handleTestPasswordSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const isCorrect = testPasswordInput === 'SuperSecret123!';
-    simulateLoginAttempt(isCorrect);
-    setTestPasswordInput('');
-  };
-
-  const handleResetPasswordSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!resetEmailInput) return;
-    const ok = resetPassword(resetEmailInput);
-    if (ok) {
-      setResetSuccessMessage(`Cryptographically signed password reset token dispatched to ${resetEmailInput}. Valid for 15 minutes.`);
-      setTimeout(() => setResetSuccessMessage(null), 5000);
-    }
-  };
 
   return (
     <div className="p-6 max-w-7xl mx-auto space-y-6">
@@ -123,52 +102,7 @@ export const AuthAndPermissions: React.FC = () => {
           </p>
         </div>
 
-        {/* Card 2: Login Throttling & Brute-Force Guard */}
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg space-y-3">
-          <div className="flex items-center space-x-2 text-amber-400">
-            <Lock className="w-4 h-4" />
-            <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200">Login Throttling Simulator</h2>
-          </div>
-
-          <div className="p-3 bg-slate-950 rounded-lg border border-slate-800/80 space-y-2 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">Failed Password Attempts:</span>
-              <span className={`font-mono font-bold ${
-                loginThrottling.failedAttempts >= 4 ? 'text-rose-400' : 'text-amber-300'
-              }`}>
-                {loginThrottling.failedAttempts} / 5
-              </span>
-            </div>
-
-            {loginThrottling.isLocked ? (
-              <div className="p-2 bg-rose-950/40 border border-rose-500/40 rounded text-rose-300 text-[11px] font-semibold flex items-center space-x-1.5 animate-pulse">
-                <Clock className="w-3.5 h-3.5" />
-                <span>LOCKED OUT: Retry in {loginThrottling.lockSecondsRemaining}s</span>
-              </div>
-            ) : (
-              <form onSubmit={handleTestPasswordSubmit} className="flex gap-2">
-                <input
-                  type="password"
-                  value={testPasswordInput}
-                  onChange={(e) => setTestPasswordInput(e.target.value)}
-                  placeholder="Try wrong password..."
-                  className="flex-1 bg-slate-900 border border-slate-700 rounded px-2.5 py-1 text-xs text-white placeholder-slate-500 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded font-semibold text-xs transition"
-                >
-                  Test
-                </button>
-              </form>
-            )}
-          </div>
-          <p className="text-[11px] text-slate-400 leading-relaxed">
-            5 consecutive invalid password attempts trigger an automated IP & account lock with exponential cooldown.
-          </p>
-        </div>
-
-        {/* Card 3: Account & Company Suspension */}
+        {/* Card 2: Account & Company Suspension */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg space-y-3">
           <div className="flex items-center space-x-2 text-rose-400">
             <UserX className="w-4 h-4" />
@@ -202,37 +136,6 @@ export const AuthAndPermissions: React.FC = () => {
             Suspended tenants immediately block outbound campaign dispatch, API keys, and access tokens until unfreezing.
           </p>
         </div>
-      </div>
-
-      {/* Password Reset Section */}
-      <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg">
-        <h2 className="text-sm font-bold text-white flex items-center space-x-2 mb-2">
-          <KeyRound className="w-4 h-4 text-indigo-400" />
-          <span>Secure Password Reset Simulator</span>
-        </h2>
-        <form onSubmit={handleResetPasswordSubmit} className="flex flex-col sm:flex-row gap-3 max-w-xl">
-          <input
-            type="email"
-            value={resetEmailInput}
-            onChange={(e) => setResetEmailInput(e.target.value)}
-            placeholder="Enter user email..."
-            className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-            required
-          />
-          <button
-            type="submit"
-            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-lg transition shrink-0"
-          >
-            Dispatch Reset Token
-          </button>
-        </form>
-
-        {resetSuccessMessage && (
-          <div className="mt-3 p-3 bg-emerald-950/40 border border-emerald-500/40 rounded-lg text-emerald-300 text-xs flex items-center space-x-2">
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-            <span>{resetSuccessMessage}</span>
-          </div>
-        )}
       </div>
 
       {/* Complete Interactive Permission Matrix */}

@@ -44,6 +44,7 @@ import {
   simulateInboundWebhookMessage,
   sendServerWhatsAppMessage,
   fetchWhatsAppServerConfig,
+  fetchSessionProfile,
   sendServerCampaignBatch,
   testWebhookHandshakeEndpoint
 } from '../lib/metaApiClient';
@@ -67,8 +68,6 @@ import {
   INITIAL_BACKGROUND_JOBS,
   INITIAL_PERMISSION_MATRIX,
   INITIAL_APP_SETTINGS,
-  ADMIN_STATS,
-  TENANT_STATS
 } from '../data/initialData';
 
 interface ImpersonationState {
@@ -90,13 +89,14 @@ interface AppContextType {
   impersonationState: ImpersonationState;
   appSettings: AppSettings;
   updateAppSettings: (settings: Partial<AppSettings>) => void;
-  adminStats: typeof ADMIN_STATS;
-  tenantStats: typeof TENANT_STATS;
+  adminStats: { users: number; usersNewThisMonth: number; payingClients: number; payingClientsNewThisMonth: number; mrr: number; arr: number };
+  tenantStats: { singleSendTemplates: number; openRatePct: number; templates: number; approvedTemplates: number; contacts: number; newContactsThisMonth: number; openChats: number; resolvedConversations: number; creditLimit: number };
   
   // Authentication & Registration View
   authView: 'app' | 'login' | 'register_company';
   setAuthView: (view: 'app' | 'login' | 'register_company') => void;
-  login: (email: string, password?: string) => { success: boolean; error?: string };
+  /** Call after Supabase sign-in: loads the workspace user + company from the server and opens the app. */
+  completeLogin: () => Promise<{ success: boolean; error?: string }>;
   logout: () => void;
   registerCompany: (data: RegisterCompanyData) => { success: boolean; error?: string; companyId?: string };
 
@@ -122,7 +122,6 @@ interface AppContextType {
   // Auth & Permissions (P0)
   loginThrottling: { failedAttempts: number; isLocked: boolean; lockSecondsRemaining: number };
   simulateLoginAttempt: (passwordCorrect: boolean) => boolean;
-  resetPassword: (email: string) => boolean;
   toggleCompanySuspension: (companyId: string, reason?: string) => void;
   updatePermission: (role: string, permission: string, allowed: boolean) => void;
 
@@ -139,8 +138,6 @@ interface AppContextType {
   updateWabaConfig: (updates: Partial<WABAConfig>) => void;
   syncTemplatesFromMeta: () => Promise<{ success: boolean; count: number; error?: string; templates?: MetaTemplate[] }>;
   syncInboundWebhookMessages: () => Promise<void>;
-  simulateCustomerInboundMessage: (phone: string, name: string, text: string) => Promise<{ success: boolean; message: string }>;
-  simulateIncomingWebhook: (type: 'MESSAGE' | 'STATUS_UPDATE', payload: any, verifySignature?: boolean) => { success: boolean; log: string };
   sendTestOutboundMessage: (toPhone: string, text: string, category?: CreditCategory) => Promise<{ success: boolean; error?: string; wamid?: string }>;
   verifyWebhookConnection: (companyId?: string) => Promise<{ success: boolean; message: string }>;
   resetWebhookVerification: (companyId?: string) => void;
@@ -204,14 +201,23 @@ interface AppContextType {
   copySupabaseSqlFix: () => void;
 }
 
+const BLANK_COMPANY = {
+  id: '', company_uid: '', name: '', code: '', status: 'active', planId: '', planName: '', ownerName: '', ownerEmail: '',
+  phone: '', mobile: '', timezone: 'Asia/Kolkata', currency: 'INR', cached_credit_balance: 0,
+  webhookConnected: false, createdAt: ''
+} as unknown as Company;
+const BLANK_USER = {
+  id: '', companyId: '', name: '', email: '', role: 'agent', status: 'active', isActive: true
+} as unknown as User;
+
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // Tenancy & Users (Webcraft Solution)
   const [companies, setCompanies] = useState<Company[]>(INITIAL_COMPANIES);
-  const [currentCompanyId, setCurrentCompanyId] = useState<string>('cmp_webcraft');
+  const [currentCompanyId, setCurrentCompanyId] = useState<string>('');
   const [users, setUsers] = useState<User[]>(INITIAL_USERS);
-  const [currentUserId, setCurrentUserId] = useState<string>('usr_owner');
+  const [currentUserId, setCurrentUserId] = useState<string>('');
   const [plans, setPlans] = useState<SubscriptionPlan[]>(INITIAL_PLANS);
   const [permissionMatrix, setPermissionMatrix] = useState<PermissionMatrix>(INITIAL_PERMISSION_MATRIX);
   const [appSettings, setAppSettings] = useState<AppSettings>(INITIAL_APP_SETTINGS);
@@ -294,8 +300,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [backgroundJobs, setBackgroundJobs] = useState<BackgroundJob[]>(INITIAL_BACKGROUND_JOBS);
 
   // Current selected entities
-  const currentCompany = companies.find(c => c.id === currentCompanyId) || companies[0];
-  const currentUser = users.find(u => u.id === currentUserId) || users[0];
+  // Before anyone has signed in there is no company/user: use blank placeholders (never real data).
+  const currentCompany = companies.find(c => c.id === currentCompanyId) || companies[0] || BLANK_COMPANY;
+  const currentUser = users.find(u => u.id === currentUserId) || users[0] || BLANK_USER;
+
+  const monthStart = new Date(); monthStart.setDate(1); monthStart.setHours(0, 0, 0, 0);
+  const isThisMonth = (iso?: string) => !!iso && new Date(iso).getTime() >= monthStart.getTime();
+  const activeCompanies = companies.filter(c => c.status === 'active');
+  const planPrice = (planId?: string) => plans.find(p => p.id === planId)?.monthlyPrice || 0;
+  const mrr = activeCompanies.reduce((sum, c) => sum + planPrice(c.planId), 0);
+  const adminStats = {
+    users: users.length,
+    usersNewThisMonth: 0,
+    payingClients: activeCompanies.length,
+    payingClientsNewThisMonth: activeCompanies.filter(c => isThisMonth(c.createdAt)).length,
+    mrr,
+    arr: mrr * 12,
+  };
+  const companyTemplates = templates.filter(t => t.companyId === currentCompany.id);
+  const companyContacts = contacts.filter(c => c.companyId === currentCompany.id);
+  const companyConvs = conversations.filter(c => c.companyId === currentCompany.id);
+  const tenantStats = {
+    singleSendTemplates: companyTemplates.length,
+    openRatePct: 0,
+    templates: companyTemplates.length,
+    approvedTemplates: companyTemplates.filter(t => t.status === 'APPROVED').length,
+    contacts: companyContacts.length,
+    newContactsThisMonth: companyContacts.filter(c => isThisMonth(c.createdAt)).length,
+    openChats: companyConvs.filter(c => String(c.status).toLowerCase() === 'open').length,
+    resolvedConversations: companyConvs.filter(c => ['resolved', 'closed'].includes(String(c.status).toLowerCase())).length,
+    creditLimit: Number(currentCompany.cached_credit_balance || 0),
+  };
   const currentWallet = wallets[currentCompanyId] || {
     companyId: currentCompanyId,
     marketingTotal: 0,
@@ -355,9 +390,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               status: c.status || 'active',
               planId: c.plan_id || 'plan_growth',
               planName: c.plan_name || 'Growth Pro',
-              ownerName: c.owner_name || 'Business Owner',
-              ownerEmail: c.owner_email || 'owner@company.com',
-              phone: c.phone || '+91 9800000000',
+              ownerName: c.owner_name || '',
+              ownerEmail: c.owner_email || '',
+              phone: c.phone || '',
               mobile: c.mobile || c.phone,
               address: c.address,
               timezone: c.timezone || 'Asia/Kolkata',
@@ -379,7 +414,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setUsers(prev => {
             const fetched = usrRes.data!.map((u: any) => ({
               id: u.id,
-              companyId: u.company_id || 'cmp_webcraft',
+              companyId: u.company_id || '',
               name: u.name || 'User',
               email: u.email || '',
               mobile: u.mobile,
@@ -403,7 +438,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (tplRes.data && tplRes.data.length > 0) {
           setTemplates(tplRes.data.map((t: any) => ({
             id: t.id || `tpl_${Date.now()}`,
-            companyId: t.company_id || t.companyId || 'cmp_webcraft',
+            companyId: t.company_id || t.companyId || '',
             metaTemplateId: t.meta_template_id || t.id,
             name: t.name || 'template',
             whatsapp_template_name: t.whatsapp_template_name || t.name || 'template',
@@ -427,7 +462,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (cntRes.data && cntRes.data.length > 0) {
           setContacts(cntRes.data.map((c: any) => ({
             id: c.id,
-            companyId: c.company_id || c.companyId || 'cmp_webcraft',
+            companyId: c.company_id || c.companyId || '',
             phone: c.phone || '',
             name: c.name || 'Contact',
             email: c.email,
@@ -448,7 +483,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (botRes.data && botRes.data.length > 0) {
           setBotRules(botRes.data.map((b: any) => ({
             id: b.id,
-            companyId: b.company_id || b.companyId || 'cmp_webcraft',
+            companyId: b.company_id || b.companyId || '',
             name: b.name || 'Bot Rule',
             priority: b.priority || 10,
             triggerType: b.trigger_type || 'CONTAINS',
@@ -470,7 +505,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setCampaigns(prev => {
             const fetched = campRes.data!.map((cp: any) => ({
               id: cp.id,
-              companyId: cp.company_id || 'cmp_webcraft',
+              companyId: cp.company_id || '',
               name: cp.name || 'Campaign',
               category: cp.category || 'MARKETING',
               templateId: cp.template_id || '',
@@ -636,86 +671,84 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const login = (email: string, password = 'Password@123'): { success: boolean; error?: string } => {
+  const completeLogin = async (): Promise<{ success: boolean; error?: string }> => {
     if (loginThrottling.isLocked) {
-      return { 
-        success: false, 
-        error: `Account temporarily locked due to repeated failed login attempts. Please wait ${loginThrottling.lockSecondsRemaining} seconds.` 
-      };
+      return { success: false, error: `Account temporarily locked. Please wait ${loginThrottling.lockSecondsRemaining} seconds.` };
+    }
+    const { profile, status, error } = await fetchSessionProfile();
+    if (!profile) {
+      if (status === 403) return { success: false, error: error || 'No active workspace user is linked to this email. Ask your administrator to add you.' };
+      if (status === 401) return { success: false, error: 'Your session could not be verified. Please sign in again.' };
+      return { success: false, error: error || 'Could not load your workspace. Please try again.' };
     }
 
-    const trimmedEmail = email.trim().toLowerCase();
-    const supabaseAuth = getSupabaseConfig().isConfigured;
+    const u = profile.user;
+    const user: User = {
+      id: u.id, companyId: u.companyId || '', name: u.name, email: u.email, mobile: u.mobile,
+      role: u.role as any, status: 'active', isActive: true, isOnline: true,
+      lastLoginAt: new Date().toISOString(),
+    } as User;
+    setUsers(prev => [user, ...prev.filter(x => x.id !== user.id && x.email.toLowerCase() !== user.email.toLowerCase())]);
 
-    // Without Supabase Auth there is no real password check, so the local demo login is
-    // available in development only - a deployed site must never let anyone in by email alone.
-    if (!supabaseAuth) {
-      if (import.meta.env.PROD) {
-        return { success: false, error: 'Sign-in is not configured on this server (Supabase Auth is required).' };
-      }
-      if (password !== 'Password@123') {
-        simulateLoginAttempt(false);
-        return { success: false, error: 'Invalid email or password.' };
-      }
+    const c = profile.company;
+    if (c) {
+      const company = {
+        id: c.id, company_uid: c.company_uid || c.code, name: c.name, code: c.code, status: c.status || 'active',
+        planId: c.plan_id || '', planName: c.plan_name || '', ownerName: c.owner_name || '', ownerEmail: c.owner_email || '',
+        phone: c.phone || '', mobile: c.mobile || c.phone || '', address: c.address, timezone: c.timezone || 'Asia/Kolkata',
+        currency: c.currency || 'INR', cached_credit_balance: Number(c.cached_credit_balance || 0),
+        wabaId: c.waba_id || '', phoneNumberId: c.phone_number_id || '', graphApiVersion: c.graph_api_version || 'v22.0',
+        displayPhoneNumber: c.display_phone_number, verifiedName: c.verified_name, qualityRating: c.quality_rating,
+        webhookConnected: Boolean(c.webhook_connected), createdAt: c.created_at || new Date().toISOString(),
+      } as unknown as Company;
+      setCompanies(prev => [company, ...prev.filter(x => x.id !== company.id)]);
+      setCurrentCompanyId(company.id);
+    } else if (u.companyId) {
+      setCurrentCompanyId(u.companyId);
     }
 
-    const foundUser = users.find(u => u.email.toLowerCase() === trimmedEmail);
-    if (!foundUser) {
-      simulateLoginAttempt(false);
-      return { success: false, error: supabaseAuth ? 'No workspace user is linked to this email.' : 'Invalid email or password.' };
-    }
-
-    if (foundUser.status === 'blocked' || !foundUser.isActive) {
-      return { success: false, error: 'This user account is suspended or blocked by the administrator.' };
-    }
-
-    simulateLoginAttempt(true);
-    setCurrentUserId(foundUser.id);
-    if (foundUser.companyId) {
-      setCurrentCompanyId(foundUser.companyId);
-    }
+    setCurrentUserId(user.id);
     setImpersonationState({ isImpersonating: false });
+    simulateLoginAttempt(true);
     setAuthView('app');
-    addAudit('AUTH', 'LOGIN_SUCCESS', `User ${foundUser.email} logged in successfully`, foundUser.companyId);
+    addAudit('AUTH', 'LOGIN_SUCCESS', `User ${user.email} signed in`, u.companyId || undefined);
+    // Load the rest of this company's data now that the session exists.
+    syncWithSupabase().catch(() => {});
     return { success: true };
   };
 
+  const logout = () => {
+    addAudit('AUTH', 'LOGOUT', `User ${currentUser.email} signed out`);
+    const finish = () => {
+      // Drop every in-memory and cached record so the next person on this browser starts clean.
+      try {
+        ['omniwaba_templates_cache', 'omniwaba_conversations_cache', 'omniwaba_messages_cache'].forEach(k => localStorage.removeItem(k));
+      } catch { /* storage unavailable */ }
+      window.location.reload();
+    };
+    if (getSupabaseConfig().isConfigured) {
+      authSupabase.auth.signOut().catch(() => {}).finally(finish);
+    } else {
+      finish();
+    }
+  };
+
   // Restore an existing Supabase session on page load, and return to the login screen when it ends.
-  const usersRef = useRef(users);
-  usersRef.current = users;
+  const authViewRef = useRef(authView);
+  authViewRef.current = authView;
   useEffect(() => {
     if (!getSupabaseConfig().isConfigured) return;
     let active = true;
-    const applySession = (email?: string | null) => {
-      if (!email) return;
-      const u = usersRef.current.find(x => x.email.toLowerCase() === email.toLowerCase());
-      if (u && u.isActive && u.status !== 'blocked') {
-        setCurrentUserId(u.id);
-        if (u.companyId) setCurrentCompanyId(u.companyId);
-        setAuthView(v => (v === 'login' ? 'app' : v));
-      }
-    };
     authSupabase.auth.getSession().then(({ data }) => {
-      if (active) applySession(data?.session?.user?.email);
+      if (active && data?.session) completeLogin().catch(() => {});
     }).catch(() => {});
     const { data: sub } = authSupabase.auth.onAuthStateChange((event, session) => {
-      if (event === 'SIGNED_OUT' || (!session && event !== 'INITIAL_SESSION')) {
-        setImpersonationState({ isImpersonating: false });
-        setAuthView('login');
+      if ((event === 'SIGNED_OUT' || (!session && event !== 'INITIAL_SESSION')) && authViewRef.current === 'app') {
+        window.location.reload();
       }
     });
     return () => { active = false; sub?.subscription?.unsubscribe(); };
   }, []);
-
-  const logout = () => {
-    setImpersonationState({ isImpersonating: false });
-    addAudit('AUTH', 'LOGOUT', `User ${currentUser.email} logged out of session`);
-    if (getSupabaseConfig().isConfigured) {
-      // Ends the Supabase session so the API token stops working for this browser.
-      authSupabase.auth.signOut().catch(() => {});
-    }
-    setAuthView('login');
-  };
 
   const registerCompany = (data: RegisterCompanyData): { success: boolean; error?: string; companyId?: string } => {
     if (!data.companyName.trim() || !data.email.trim()) {
@@ -1214,10 +1247,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => clearInterval(timer);
   }, [loginThrottling.isLocked]);
 
-  const resetPassword = (email: string): boolean => {
-    addAudit('AUTH', 'PASSWORD_RESET_DISPATCHED', `Cryptographically signed password reset link sent to ${email}`);
-    return true;
-  };
 
   const toggleCompanySuspension = (companyId: string, reason = 'Administrative review') => {
     setCompanies(prev => prev.map(c => {
@@ -1682,7 +1711,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           contactId: contact.id,
           contactPhone: fromPhone,
           contactName: contact.name,
-          assignedAgentId: 'usr_agent_rahul',
+          assignedAgentId: undefined,
           assignedAgentName: 'Rahul Verma',
           status: 'open',
           isBotHandled: true,
@@ -2580,7 +2609,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           contactId: `cnt_${cleanPhoneDigits}`,
           contactPhone: fromPhone,
           contactName: contactName,
-          assignedAgentId: 'usr_agent_rahul',
+          assignedAgentId: undefined,
           assignedAgentName: 'Rahul Sharma',
           status: 'open',
           isBotHandled: false,
@@ -2822,10 +2851,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       status: 'active',
       planId: planId || 'plan_basic',
       planName: plans.find(p => p.id === planId)?.name || 'Basic',
-      ownerName: companyData.ownerName || 'Business Owner',
-      ownerEmail: companyData.ownerEmail || 'owner@company.com',
-      phone: companyData.phone || '+91 9800000000',
-      mobile: companyData.mobile || '+91 9800000000',
+      ownerName: companyData.ownerName || '',
+      ownerEmail: companyData.ownerEmail || '',
+      phone: companyData.phone || '',
+      mobile: companyData.mobile || '',
       address: companyData.address || 'New Delhi, India',
       timezone: companyData.timezone || 'Asia/Kolkata',
       currency: companyData.currency || 'INR',
@@ -2952,11 +2981,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateAppSettings,
         authView,
         setAuthView,
-        login,
+        completeLogin,
         logout,
         registerCompany,
-        adminStats: ADMIN_STATS,
-        tenantStats: TENANT_STATS,
+        adminStats,
+        tenantStats,
         switchCompany,
         switchUser,
         startImpersonation,
@@ -2972,7 +3001,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         reconcileLedger,
         loginThrottling,
         simulateLoginAttempt,
-        resetPassword,
         toggleCompanySuspension,
         updatePermission,
         apiKeys,
@@ -2985,8 +3013,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateWabaConfig,
         syncTemplatesFromMeta,
         syncInboundWebhookMessages,
-        simulateCustomerInboundMessage,
-        simulateIncomingWebhook,
         sendTestOutboundMessage,
         campaigns,
         createCampaign,

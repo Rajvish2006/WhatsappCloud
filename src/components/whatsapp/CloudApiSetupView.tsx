@@ -1066,7 +1066,7 @@ export const CloudApiSetupView: React.FC = () => {
 
             <div className="space-y-2">
               <div className="space-y-1 text-[11px]">
-                <label className="text-slate-600 font-semibold block">Target Endpoint for Simulation:</label>
+                <label className="text-slate-600 font-semibold block">Endpoint to test:</label>
                 <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg text-[10px] font-bold">
                   <button
                     type="button"

@@ -228,46 +228,8 @@ export const Navbar: React.FC<NavbarProps> = ({ breadcrumb, onBackToAccount }) =
                   })}
                 </div>
 
-                <div className="p-2 border-t border-slate-100 bg-slate-50/70 space-y-1">
-                  <button
-                    type="button"
-                    onClick={() => { setIsCompanyDropdownOpen(false); setAuthView('register_company'); }}
-                    className="w-full text-left px-2 py-1 text-[11px] font-bold text-blue-600 hover:text-blue-700 flex items-center space-x-1.5"
-                  >
-                    <UserPlus className="w-3.5 h-3.5" />
-                    <span>+ Register New Company Account</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => { setIsCompanyDropdownOpen(false); setAuthView('login'); }}
-                    className="w-full text-left px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 flex items-center space-x-1.5"
-                  >
-                    <LogIn className="w-3.5 h-3.5 text-slate-400" />
-                    <span>Go to Single Login Page</span>
-                  </button>
-                </div>
               </div>
             )}
-          </div>
-
-          {/* Direct Public Page Links for Testing & Quick Access */}
-          <div className="hidden sm:flex items-center space-x-1.5 text-xs">
-            <button
-              type="button"
-              onClick={() => setAuthView('login')}
-              className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-blue-600 hover:bg-slate-100 rounded-md transition"
-              title="Open Unified Single Login Page"
-            >
-              Sign In
-            </button>
-            <button
-              type="button"
-              onClick={() => setAuthView('register_company')}
-              className="px-2 py-1 text-[11px] font-medium text-blue-600 hover:text-blue-700 hover:bg-blue-50 rounded-md transition font-semibold"
-              title="Open Direct Company Registration Page"
-            >
-              + Register
-            </button>
           </div>
 
           {/* Supabase Status Pill */}

@@ -707,3 +707,21 @@ export async function testWebhookHandshakeEndpoint(
   }
 }
 
+
+
+export interface SessionProfile {
+  user: { id: string; name: string; email: string; mobile: string; role: string; companyId: string | null };
+  company: Record<string, any> | null;
+}
+
+/** Who is signed in, according to the server (workspace user + company). */
+export async function fetchSessionProfile(): Promise<{ profile?: SessionProfile; status: number; error?: string }> {
+  try {
+    const res = await apiFetch('/api/whatsapp/me');
+    const parsed = await safeParseResponse(res);
+    if (res.ok && parsed.isJson) return { profile: parsed.data as SessionProfile, status: res.status };
+    return { status: res.status, error: parsed.data?.error || `Server answered HTTP ${res.status}.` };
+  } catch (err: any) {
+    return { status: 0, error: err?.message || 'Could not reach the server.' };
+  }
+}

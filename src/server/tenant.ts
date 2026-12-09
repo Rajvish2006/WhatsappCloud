@@ -19,6 +19,10 @@ export type TenantRole = 'super_admin' | 'company_admin' | 'agent';
 
 export interface Tenant {
   userId: string;
+  /** id of the row in the workspace `users` table */
+  rowId?: string;
+  name?: string;
+  mobile?: string;
   email: string;
   companyId: string | null;
   role: TenantRole;
@@ -57,7 +61,7 @@ export async function resolveTenant(user: AuthedUser): Promise<Tenant | null> {
 
   const { data, error } = await supabase
     .from('users')
-    .select('id, company_id, email, role, status, is_active')
+    .select('id, company_id, email, name, mobile, role, status, is_active')
     .ilike('email', key) // case-insensitive exact match (no wildcards in a normal email)
     .limit(2);
 
@@ -69,6 +73,9 @@ export async function resolveTenant(user: AuthedUser): Promise<Tenant | null> {
       const role = normalizeRole(row.role);
       tenant = {
         userId: user.id,
+        rowId: row.id,
+        name: row.name || undefined,
+        mobile: row.mobile || undefined,
         email: key,
         companyId: row.company_id || null,
         role,

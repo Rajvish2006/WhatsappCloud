@@ -752,6 +752,33 @@ export function createApiRouter(): Router {
     tenant.isSuperAdmin ? undefined : tenant.companyId;
 
   // ---------------------------------------------------------------- config
+  // Who am I? The signed-in workspace user plus their company (no secrets). The browser builds its
+  // session from this instead of any built-in demo accounts.
+  router.get('/whatsapp/me', async (req: Request, res: Response) => {
+    const tenant = getTenant(req);
+    let company: Record<string, any> | null = null;
+    const supabase = getServerSupabase();
+    if (supabase && tenant.companyId) {
+      const { data } = await supabase
+        .from('companies')
+        .select('id, company_uid, name, code, status, plan_id, plan_name, owner_name, owner_email, phone, mobile, address, timezone, currency, cached_credit_balance, waba_id, phone_number_id, graph_api_version, display_phone_number, verified_name, quality_rating, webhook_connected, created_at')
+        .eq('id', tenant.companyId)
+        .limit(1);
+      company = data?.[0] || null;
+    }
+    res.json({
+      user: {
+        id: tenant.rowId || tenant.userId,
+        name: tenant.name || tenant.email,
+        email: tenant.email,
+        mobile: tenant.mobile || '',
+        role: tenant.role,
+        companyId: tenant.companyId,
+      },
+      company,
+    });
+  });
+
   router.get('/whatsapp/config', async (req: Request, res: Response) => {
     const tenant = getTenant(req);
     const resolved = await getTenantMetaConfig(tenant);
