@@ -220,7 +220,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     isImpersonating: false
   });
 
-  const [authView, setAuthView] = useState<'app' | 'login' | 'register_company'>('app');
+  // Always start at the login screen. A stored Supabase session (if any) is restored below.
+  const [authView, setAuthView] = useState<'app' | 'login' | 'register_company'>('login');
 
   // Credit Accounting
   const [wallets, setWallets] = useState<Record<string, CreditWallet>>(INITIAL_WALLETS);
@@ -644,10 +645,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const trimmedEmail = email.trim().toLowerCase();
+    const supabaseAuth = getSupabaseConfig().isConfigured;
+
+    // Without Supabase Auth there is no real password check, so the local demo login is
+    // available in development only - a deployed site must never let anyone in by email alone.
+    if (!supabaseAuth) {
+      if (import.meta.env.PROD) {
+        return { success: false, error: 'Sign-in is not configured on this server (Supabase Auth is required).' };
+      }
+      if (password !== 'Password@123') {
+        simulateLoginAttempt(false);
+        return { success: false, error: 'Invalid email or password.' };
+      }
+    }
+
     const foundUser = users.find(u => u.email.toLowerCase() === trimmedEmail);
     if (!foundUser) {
       simulateLoginAttempt(false);
-      return { success: false, error: 'Invalid credentials. User with this email address does not exist.' };
+      return { success: false, error: supabaseAuth ? 'No workspace user is linked to this email.' : 'Invalid email or password.' };
     }
 
     if (foundUser.status === 'blocked' || !foundUser.isActive) {
@@ -664,6 +679,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     addAudit('AUTH', 'LOGIN_SUCCESS', `User ${foundUser.email} logged in successfully`, foundUser.companyId);
     return { success: true };
   };
+
+  // Restore an existing Supabase session on page load, and return to the login screen when it ends.
+  const usersRef = useRef(users);
+  usersRef.current = users;
+  useEffect(() => {
+    if (!getSupabaseConfig().isConfigured) return;
+    let active = true;
+    const applySession = (email?: string | null) => {
+      if (!email) return;
+      const u = usersRef.current.find(x => x.email.toLowerCase() === email.toLowerCase());
+      if (u && u.isActive && u.status !== 'blocked') {
+        setCurrentUserId(u.id);
+        if (u.companyId) setCurrentCompanyId(u.companyId);
+        setAuthView(v => (v === 'login' ? 'app' : v));
+      }
+    };
+    authSupabase.auth.getSession().then(({ data }) => {
+      if (active) applySession(data?.session?.user?.email);
+    }).catch(() => {});
+    const { data: sub } = authSupabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'SIGNED_OUT' || (!session && event !== 'INITIAL_SESSION')) {
+        setImpersonationState({ isImpersonating: false });
+        setAuthView('login');
+      }
+    });
+    return () => { active = false; sub?.subscription?.unsubscribe(); };
+  }, []);
 
   const logout = () => {
     setImpersonationState({ isImpersonating: false });

@@ -22,6 +22,7 @@ export const LoginPage: React.FC = () => {
     loginThrottling, 
     resetPassword, 
     setAuthView,
+    simulateLoginAttempt,
     users
   } = useApp();
 
@@ -41,6 +42,14 @@ export const LoginPage: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
+    if (loginThrottling.isLocked) {
+      setErrorMessage(`Too many failed attempts. Wait ${loginThrottling.lockSecondsRemaining}s and try again.`);
+      return;
+    }
+    if (!email.trim() || !password) {
+      setErrorMessage('Enter your email and password.');
+      return;
+    }
     setIsLoading(true);
 
     try {
@@ -49,6 +58,7 @@ export const LoginPage: React.FC = () => {
       if (supabaseAuthEnabled) {
         const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
         if (error) {
+          simulateLoginAttempt(false); // count failed Supabase logins toward the lockout too
           setErrorMessage(error.message === 'Invalid login credentials' ? 'Invalid email or password.' : error.message);
           return;
         }
